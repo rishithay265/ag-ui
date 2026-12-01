@@ -6,16 +6,17 @@ import { NEON_AI_GATEWAY_MODELS, NeonModel } from "@/lib/models";
 
 interface ModelSelectorProps {
   selectedModelId: string;
+  models?: NeonModel[];
   onSelect: (modelId: string) => void;
 }
 
-export function ModelSelector({ selectedModelId, onSelect }: ModelSelectorProps) {
+export function ModelSelector({ selectedModelId, models = NEON_AI_GATEWAY_MODELS, onSelect }: ModelSelectorProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [openWeightsOnly, setOpenWeightsOnly] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
-  const selected = NEON_AI_GATEWAY_MODELS.find((m) => m.id === selectedModelId) || NEON_AI_GATEWAY_MODELS[0];
+  const selected = models.find((m) => m.id === selectedModelId) || models[0] || NEON_AI_GATEWAY_MODELS[0];
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -27,7 +28,7 @@ export function ModelSelector({ selectedModelId, onSelect }: ModelSelectorProps)
     return () => document.removeEventListener("mousedown", handler);
   }, []);
 
-  const filtered = NEON_AI_GATEWAY_MODELS.filter((m) => {
+  const filtered = models.filter((m) => {
     if (openWeightsOnly && !m.openWeights) return false;
     if (!search.trim()) return true;
     const q = search.toLowerCase();

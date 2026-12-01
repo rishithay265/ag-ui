@@ -22,6 +22,14 @@ import {
   Copy,
   Check,
   RotateCcw,
+  Mic,
+  MicOff,
+  Volume2,
+  Sun,
+  Moon,
+  Download,
+  Brain,
+  Command,
 } from "lucide-react";
 import {
   ChatSession,
@@ -31,12 +39,13 @@ import {
   ToolCallRecord,
   Attachment,
 } from "@/lib/types";
-import { DEFAULT_MODEL_ID, NEON_AI_GATEWAY_MODELS } from "@/lib/models";
+import { DEFAULT_MODEL_ID, NEON_AI_GATEWAY_MODELS, NeonModel } from "@/lib/models";
 import { BUILT_IN_COMPANIONS, DEFAULT_SYSTEM_PROMPT } from "@/lib/companions";
 import { ModelSelector } from "@/components/ModelSelector";
 import { CompanionModal } from "@/components/CompanionModal";
 import { AGUIInspector } from "@/components/AGUIInspector";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
+import { CommandPalette } from "@/components/CommandPalette";
 
 const STORAGE_KEYS = {
   SESSIONS: "agui_chat_sessions_v1",
@@ -75,6 +84,11 @@ export default function AgenticChatPage() {
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgText, setEditingMsgText] = useState("");
+  const [models, setModels] = useState<NeonModel[]>(NEON_AI_GATEWAY_MODELS);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [isDark, setIsDark] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -85,7 +99,79 @@ export default function AgenticChatPage() {
     if (window.innerWidth >= 768) {
       setSidebarOpen(true);
     }
+    setIsDark(document.documentElement.classList.contains("dark") || window.matchMedia("(prefers-color-scheme: dark)").matches);
+    fetch("/api/models")
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d?.models) && d.models.length > 0) {
+          setModels(d.models);
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((prev) => !prev);
+      } else if (e.key === "Escape") {
+        setCmdOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const toggleTheme = () => {
+    const next = !isDark;
+    setIsDark(next);
+    document.documentElement.classList.toggle("dark", next);
+  };
+
+  const handleExportMarkdown = () => {
+    if (!activeSession) return;
+    const md = activeSession.messages
+      .map((m) => `### ${m.role === "user" ? "User" : "Assistant"}\n\n${m.content}`)
+      .join("\n\n---\n\n");
+    const blob = new Blob([`# ${activeSession.title}\n\n${md}`], { type: "text/markdown" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${activeSession.title.replace(/[^a-z0-9]/gi, "_").toLowerCase()}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleVoiceInput = () => {
+    const SpeechRecognition =
+      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown }).SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+    if (!SpeechRecognition) return;
+    const recognition = new SpeechRecognition() as {
+      lang: string;
+      interimResults: boolean;
+      onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+      onend: () => void;
+      start: () => void;
+    };
+    recognition.lang = "en-US";
+    recognition.interimResults = false;
+    setIsListening(true);
+    recognition.onresult = (event) => {
+      const transcript = event.results[0]?.[0]?.transcript || "";
+      if (transcript) setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+    };
+    recognition.onend = () => setIsListening(false);
+    recognition.start();
+  };
+
+  const handleSpeak = (text: string) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text.replace(/[#`*]/g, ""));
+    window.speechSynthesis.speak(utterance);
+  };
 
   // Hydrate from localStorage
   useEffect(() => {
@@ -273,7 +359,30 @@ export default function AgenticChatPage() {
               ...prev.slice(0, 99),
             ]);
 
-            if (ev.type === "TEXT_MESSAGE_CONTENT" && ev.delta) {
+            if (ev.type === "REASONING_CONTENT" && ev.delta) {
+              updateActiveSession((s) => ({
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === assistantMsgId ? { ...m, reasoning: (m.reasoning || "") + ev.delta } : m
+                ),
+              }));
+            } else if (ev.type === "RUN_FINISHED" && ev.usage) {
+              updateActiveSession((s) => ({
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        usage: {
+                          promptTokens: ev.usage.prompt_tokens,
+                          completionTokens: ev.usage.completion_tokens,
+                          totalTokens: ev.usage.total_tokens,
+                        },
+                      }
+                    : m
+                ),
+              }));
+            } else if (ev.type === "TEXT_MESSAGE_CONTENT" && ev.delta) {
               updateActiveSession((s) => ({
                 ...s,
                 messages: s.messages.map((m) =>
@@ -595,20 +704,46 @@ export default function AgenticChatPage() {
 
             <ModelSelector
               selectedModelId={activeSession.modelId}
+              models={models}
               onSelect={(modelId) => updateActiveSession((s) => ({ ...s, modelId }))}
             />
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => setCmdOpen(true)}
+              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              title="Command Palette (Cmd+K)"
+            >
+              <Command className="w-3.5 h-3.5" />
+              <span className="font-mono text-[10px]">⌘K</span>
+            </button>
+
+            <button
+              onClick={handleExportMarkdown}
+              className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              title="Export Markdown"
+            >
+              <Download className="w-4 h-4" />
+            </button>
+
+            <button
+              onClick={toggleTheme}
+              className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              title="Toggle Theme"
+            >
+              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
             <button
               onClick={() => {
                 setDraftSystemPrompt(activeSession.systemPrompt);
                 setSystemPromptModalOpen(true);
               }}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">System Prompt</span>
+              <span className="hidden md:inline">System Prompt</span>
             </button>
 
             <button
@@ -799,37 +934,64 @@ export default function AgenticChatPage() {
                         </div>
                       )}
 
+                      {/* Reasoning Block */}
+                      {msg.reasoning && (
+                        <details className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#11141b] text-xs overflow-hidden">
+                          <summary className="flex items-center gap-2 px-3 py-2 cursor-pointer select-none text-slate-500">
+                            <Brain className="w-3.5 h-3.5 text-purple-500" />
+                            <span>Reasoning</span>
+                          </summary>
+                          <div className="px-3 py-2 border-t border-slate-200/70 dark:border-slate-800 text-slate-500 dark:text-slate-400 whitespace-pre-wrap">
+                            {msg.reasoning}
+                          </div>
+                        </details>
+                      )}
+
                       {/* Assistant Markdown */}
                       {msg.content ? (
                         <div className="group space-y-1.5">
                           <MarkdownRenderer content={msg.content} />
-                          <div className="flex items-center gap-1 pt-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
-                            <button
-                              onClick={() => handleCopyMessage(msg.id, msg.content)}
-                              className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                              title="Copy response"
-                            >
-                              {copiedMsgId === msg.id ? (
-                                <>
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                  <span className="text-emerald-500">Copied</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="w-3.5 h-3.5" />
-                                  <span>Copy</span>
-                                </>
-                              )}
-                            </button>
-                            <button
-                              onClick={() => handleRetry(msg.id)}
-                              disabled={isStreaming}
-                              className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
-                              title="Retry response"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              <span>Retry</span>
-                            </button>
+                          <div className="flex items-center justify-between pt-0.5">
+                            <div className="flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                              <button
+                                onClick={() => handleCopyMessage(msg.id, msg.content)}
+                                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                title="Copy response"
+                              >
+                                {copiedMsgId === msg.id ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                    <span className="text-emerald-500">Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                onClick={() => handleRetry(msg.id)}
+                                disabled={isStreaming}
+                                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                                title="Retry response"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>Retry</span>
+                              </button>
+                              <button
+                                onClick={() => handleSpeak(msg.content)}
+                                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                title="Read aloud"
+                              >
+                                <Volume2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            {msg.usage?.totalTokens && (
+                              <span className="text-[10px] font-mono text-slate-400">
+                                {msg.usage.totalTokens} tok
+                              </span>
+                            )}
                           </div>
                         </div>
                       ) : (
@@ -909,6 +1071,18 @@ export default function AgenticChatPage() {
                     onChange={handleFileAttach}
                     className="hidden"
                   />
+                  <button
+                    type="button"
+                    onClick={handleVoiceInput}
+                    className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                      isListening
+                        ? "text-red-500 bg-red-500/10"
+                        : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800"
+                    }`}
+                    title="Voice input"
+                  >
+                    {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                  </button>
                   <span className="flex items-center gap-1">
                     <Sparkles className="w-3 h-3 text-emerald-500" />
                     <span className="hidden sm:inline">Neon AI Gateway</span>
@@ -996,6 +1170,18 @@ export default function AgenticChatPage() {
           </div>
         </div>
       )}
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        models={models}
+        companions={companions}
+        onSelectModel={(modelId) => updateActiveSession((s) => ({ ...s, modelId }))}
+        onSelectCompanion={(c) => handleNewChat(c)}
+        onNewChat={() => handleNewChat(null)}
+        onToggleInspector={() => setInspectorOpen((p) => !p)}
+        onToggleTheme={toggleTheme}
+        onExportMarkdown={handleExportMarkdown}
+      />
     </div>
   );
 }

@@ -181,6 +181,10 @@ export async function POST(req: NextRequest) {
 
       try {
         emit({ type: "RUN_STARTED", threadId, runId, model });
+        emit({
+          type: "STATE_SNAPSHOT",
+          snapshot: { phase: "running", model, toolCallsExecuted: 0 },
+        });
 
         // If Demo Mode is enabled or no API key is configured
         if (demoMode || !apiKey) {
@@ -364,6 +368,9 @@ export async function POST(req: NextRequest) {
 
         const chatEndpoint = `${gatewayRoot}/v1/chat/completions`;
 
+        let lastUsage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null = null;
+        let toolCallsExecuted = 0;
+
         for (let step = 0; step < 3; step++) {
           const response = await fetch(chatEndpoint, {
             method: "POST",
@@ -376,6 +383,7 @@ export async function POST(req: NextRequest) {
               messages: conversation,
               tools: AGENT_TOOLS,
               stream: true,
+              stream_options: { include_usage: true },
             }),
           });
 
@@ -409,21 +417,34 @@ export async function POST(req: NextRequest) {
 
               try {
                 const parsed = JSON.parse(dataStr);
+                if (parsed.usage) {
+                  lastUsage = parsed.usage;
+                }
                 const delta = parsed.choices?.[0]?.delta;
                 if (!delta) continue;
 
+                if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+                  emit({ type: "REASONING_CONTENT", messageId: msgId, delta: delta.reasoning_content });
+                }
+
                 if (delta.content) {
                   let chunkText = "";
+                  let reasoningText = "";
                   if (typeof delta.content === "string") {
                     chunkText = delta.content;
                   } else if (Array.isArray(delta.content)) {
                     for (const block of delta.content) {
                       if (block?.type === "text" && typeof block.text === "string") {
                         chunkText += block.text;
+                      } else if (block?.type === "reasoning" && Array.isArray(block.summary)) {
+                        reasoningText += block.summary.map((s: { text?: string }) => s?.text || "").join("");
                       } else if (block?.type === "image_url" && block.image_url?.url) {
                         chunkText += `\n\n![Generated Image](${block.image_url.url})\n\n`;
                       }
                     }
+                  }
+                  if (reasoningText) {
+                    emit({ type: "REASONING_CONTENT", messageId: msgId, delta: reasoningText });
                   }
                   if (chunkText) {
                     if (!textStarted) {
@@ -502,6 +523,11 @@ export async function POST(req: NextRequest) {
             emit({ type: "TOOL_CALL_END", toolCallId: tc.id });
             const result = executeTool(tc.name, tc.arguments, knowledgeBase);
             emit({ type: "TOOL_CALL_RESULT", toolCallId: tc.id, content: result });
+            toolCallsExecuted += 1;
+            emit({
+              type: "STATE_DELTA",
+              delta: [{ op: "replace", path: "/toolCallsExecuted", value: toolCallsExecuted }],
+            });
             conversation.push({
               role: "tool",
               tool_call_id: tc.id,
@@ -510,7 +536,11 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        emit({ type: "RUN_FINISHED", threadId, runId });
+        emit({
+          type: "STATE_DELTA",
+          delta: [{ op: "replace", path: "/phase", value: "completed" }],
+        });
+        emit({ type: "RUN_FINISHED", threadId, runId, usage: lastUsage });
         controller.close();
       } catch (err) {
         emit({

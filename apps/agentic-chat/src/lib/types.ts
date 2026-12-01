@@ -17,9 +17,15 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
+  reasoning?: string;
   attachments?: Attachment[];
   model?: string;
   toolCalls?: ToolCallRecord[];
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
   createdAt: number;
 }
 
