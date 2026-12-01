@@ -1,0 +1,388 @@
+import { NextRequest } from "next/server";
+
+export const runtime = "nodejs";
+
+interface KnowledgeItem {
+  id: string;
+  name: string;
+  type: string;
+  content: string;
+}
+
+interface IncomingMessage {
+  role: "user" | "assistant" | "system" | "tool";
+  content: string;
+  tool_call_id?: string;
+  tool_calls?: Array<{
+    id: string;
+    type: "function";
+    function: { name: string; arguments: string };
+  }>;
+}
+
+const AGENT_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "search_knowledge_base",
+      description:
+        "Search the active Companion's uploaded knowledge base, documents, and datasets for relevant information.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "The search query or keywords to look up in the knowledge base.",
+          },
+        },
+        required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "calculate",
+      description: "Evaluate a mathematical expression accurately (e.g., '(15850 - 12400) / 12400 * 100').",
+      parameters: {
+        type: "object",
+        properties: {
+          expression: {
+            type: "string",
+            description: "A valid arithmetic expression using numbers and +, -, *, /, (, ), %.",
+          },
+        },
+        required: ["expression"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_current_datetime",
+      description: "Get the current UTC date and time.",
+      parameters: {
+        type: "object",
+        properties: {},
+      },
+    },
+  },
+];
+
+function executeTool(name: string, argsJson: string, knowledgeBase: KnowledgeItem[]): string {
+  try {
+    const args = argsJson ? JSON.parse(argsJson) : {};
+    if (name === "search_knowledge_base") {
+      const query = String(args.query || "").toLowerCase();
+      if (!knowledgeBase || knowledgeBase.length === 0) {
+        return JSON.stringify({
+          found: false,
+          message: "No knowledge base items or datasets are attached to this Companion.",
+        });
+      }
+      const terms = query.split(/\s+/).filter(Boolean);
+      const matches = knowledgeBase
+        .map((item) => {
+          const text = `${item.name}\n${item.content}`.toLowerCase();
+          const score = terms.reduce((acc, t) => acc + (text.includes(t) ? 1 : 0), 0);
+          return { item, score };
+        })
+        .filter((m) => m.score > 0 || terms.length === 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 3)
+        .map((m) => ({
+          name: m.item.name,
+          type: m.item.type,
+          excerpt: m.item.content.slice(0, 1500),
+        }));
+
+      return JSON.stringify({
+        found: matches.length > 0,
+        results: matches.length > 0 ? matches : knowledgeBase.slice(0, 2).map((k) => ({ name: k.name, excerpt: k.content.slice(0, 800) })),
+      });
+    }
+
+    if (name === "calculate") {
+      const expr = String(args.expression || "");
+      if (!/^[0-9+\-*/().%\s]+$/.test(expr)) {
+        return JSON.stringify({ error: "Invalid characters in expression." });
+      }
+      const result = Function(`"use strict"; return (${expr});`)();
+      return JSON.stringify({ expression: expr, result });
+    }
+
+    if (name === "get_current_datetime") {
+      return JSON.stringify({ utc: new Date().toISOString() });
+    }
+
+    return JSON.stringify({ error: `Unknown tool: ${name}` });
+  } catch (err) {
+    return JSON.stringify({ error: err instanceof Error ? err.message : "Tool execution failed" });
+  }
+}
+
+function encodeSSE(event: Record<string, unknown>): Uint8Array {
+  return new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
+}
+
+export async function POST(req: NextRequest) {
+  const body = await req.json();
+  const {
+    messages = [],
+    model = "claude-sonnet-5-5",
+    systemPrompt = "",
+    knowledgeBase = [],
+    apiKey: clientApiKey = "",
+    baseUrl: clientBaseUrl = "",
+    demoMode = false,
+  } = body as {
+    messages: IncomingMessage[];
+    model: string;
+    systemPrompt: string;
+    knowledgeBase: KnowledgeItem[];
+    apiKey?: string;
+    baseUrl?: string;
+    demoMode?: boolean;
+  };
+
+  const apiKey = clientApiKey?.trim() || process.env.NEON_AI_GATEWAY_API_KEY || "";
+  const baseUrl = (clientBaseUrl?.trim() || process.env.NEON_AI_GATEWAY_BASE_URL || "https://ai-gateway.neon.tech/v1").replace(/\/+$/, "");
+
+  const runId = `run_${Date.now()}`;
+  const threadId = `thread_${Date.now()}`;
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const emit = (event: Record<string, unknown>) => {
+        controller.enqueue(encodeSSE({ ...event, timestamp: Date.now() }));
+      };
+
+      try {
+        emit({ type: "RUN_STARTED", threadId, runId, model });
+
+        // If Demo Mode is enabled or no API key is configured
+        if (demoMode || !apiKey) {
+          const lastUserMsg = [...messages].reverse().find((m) => m.role === "user")?.content || "";
+          const msgId = `msg_${Date.now()}`;
+
+          if (!demoMode && !apiKey) {
+            emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
+            const notice =
+              `### Neon AI Gateway API Key Required\n\n` +
+              `To converse with **${model}** via Neon AI Gateway, add your API key in **Settings** (bottom-left) or set \`NEON_AI_GATEWAY_API_KEY\` in \`.env.local\`.\n\n` +
+              `> **Tip:** You can also enable **Demo Agent Mode** in Settings to test AG-UI streaming, tool calls, and Companion knowledge bases immediately.`;
+            emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: notice });
+            emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
+            emit({ type: "RUN_FINISHED", threadId, runId });
+            controller.close();
+            return;
+          }
+
+          // Demo Mode: simulate a realistic AG-UI agentic run with tool calls
+          const shouldSearchKB = knowledgeBase.length > 0;
+          const shouldCalc = /\d+\s*[\+\-\*\/]\s*\d+|calculate|growth|percent/i.test(lastUserMsg);
+
+          if (shouldSearchKB) {
+            const tcId = `tc_${Date.now()}_kb`;
+            const args = JSON.stringify({ query: lastUserMsg.slice(0, 60) });
+            emit({ type: "TOOL_CALL_START", toolCallId: tcId, toolCallName: "search_knowledge_base", parentMessageId: msgId });
+            emit({ type: "TOOL_CALL_ARGS", toolCallId: tcId, delta: args });
+            emit({ type: "TOOL_CALL_END", toolCallId: tcId });
+            const result = executeTool("search_knowledge_base", args, knowledgeBase);
+            emit({ type: "TOOL_CALL_RESULT", toolCallId: tcId, content: result });
+          }
+
+          if (shouldCalc) {
+            const tcId = `tc_${Date.now()}_calc`;
+            const args = JSON.stringify({ expression: "(15850 - 12400) / 12400 * 100" });
+            emit({ type: "TOOL_CALL_START", toolCallId: tcId, toolCallName: "calculate", parentMessageId: msgId });
+            emit({ type: "TOOL_CALL_ARGS", toolCallId: tcId, delta: args });
+            emit({ type: "TOOL_CALL_END", toolCallId: tcId });
+            const result = executeTool("calculate", args, knowledgeBase);
+            emit({ type: "TOOL_CALL_RESULT", toolCallId: tcId, content: result });
+          }
+
+          emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
+          const demoReply =
+            `**[Demo Agent Mode · ${model}]**\n\n` +
+            `I received your message: *"${lastUserMsg}"*.\n\n` +
+            (shouldSearchKB
+              ? `I searched your Companion's **${knowledgeBase.length} knowledge base item(s)** using the \`search_knowledge_base\` AG-UI tool.\n\n`
+              : "") +
+            `Everything you see—including the **AG-UI Inspector** events on the right—is streaming over standard AG-UI SSE events (\`RUN_STARTED\`, \`TOOL_CALL_*\`, \`TEXT_MESSAGE_*\`, \`RUN_FINISHED\`).\n\n` +
+            `Add your **Neon AI Gateway** key in **Settings** to switch to live inference.`;
+
+          const words = demoReply.split(/(\s+)/);
+          for (const word of words) {
+            emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: word });
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
+          emit({ type: "RUN_FINISHED", threadId, runId });
+          controller.close();
+          return;
+        }
+
+        // Live Neon AI Gateway Agentic Loop (supports up to 3 tool-call rounds)
+        const kbSummary =
+          knowledgeBase.length > 0
+            ? `\n\nYou have access to ${knowledgeBase.length} knowledge base item(s) (${knowledgeBase.map((k) => k.name).join(", ")}). Use the \`search_knowledge_base\` tool whenever the user asks about them.`
+            : "";
+
+        const conversation: IncomingMessage[] = [
+          { role: "system", content: `${systemPrompt}${kbSummary}`.trim() },
+          ...messages,
+        ];
+
+        for (let step = 0; step < 3; step++) {
+          const response = await fetch(`${baseUrl}/chat/completions`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model,
+              messages: conversation,
+              tools: AGENT_TOOLS,
+              stream: true,
+            }),
+          });
+
+          if (!response.ok) {
+            const errText = await response.text();
+            throw new Error(`Neon AI Gateway error (${response.status}): ${errText}`);
+          }
+
+          const reader = response.body?.getReader();
+          if (!reader) throw new Error("No response stream from Neon AI Gateway");
+
+          const decoder = new TextDecoder();
+          let buffer = "";
+          const msgId = `msg_${Date.now()}_${step}`;
+          let textStarted = false;
+          let fullText = "";
+          const toolCallsMap: Record<number, { id: string; name: string; arguments: string }> = {};
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed || !trimmed.startsWith("data:")) continue;
+              const dataStr = trimmed.slice(5).trim();
+              if (dataStr === "[DONE]") continue;
+
+              try {
+                const parsed = JSON.parse(dataStr);
+                const delta = parsed.choices?.[0]?.delta;
+                if (!delta) continue;
+
+                if (delta.content) {
+                  if (!textStarted) {
+                    emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
+                    textStarted = true;
+                  }
+                  fullText += delta.content;
+                  emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: delta.content });
+                }
+
+                if (delta.tool_calls) {
+                  for (const tc of delta.tool_calls) {
+                    const idx = tc.index ?? 0;
+                    if (!toolCallsMap[idx]) {
+                      toolCallsMap[idx] = {
+                        id: tc.id || `tc_${Date.now()}_${idx}`,
+                        name: tc.function?.name || "",
+                        arguments: "",
+                      };
+                      if (toolCallsMap[idx].name) {
+                        emit({
+                          type: "TOOL_CALL_START",
+                          toolCallId: toolCallsMap[idx].id,
+                          toolCallName: toolCallsMap[idx].name,
+                          parentMessageId: msgId,
+                        });
+                      }
+                    }
+                    if (tc.function?.name && !toolCallsMap[idx].name) {
+                      toolCallsMap[idx].name = tc.function.name;
+                      emit({
+                        type: "TOOL_CALL_START",
+                        toolCallId: toolCallsMap[idx].id,
+                        toolCallName: toolCallsMap[idx].name,
+                        parentMessageId: msgId,
+                      });
+                    }
+                    if (tc.function?.arguments) {
+                      toolCallsMap[idx].arguments += tc.function.arguments;
+                      emit({
+                        type: "TOOL_CALL_ARGS",
+                        toolCallId: toolCallsMap[idx].id,
+                        delta: tc.function.arguments,
+                      });
+                    }
+                  }
+                }
+              } catch {
+                // Ignore malformed SSE chunks
+              }
+            }
+          }
+
+          if (textStarted) {
+            emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
+          }
+
+          const toolCalls = Object.values(toolCallsMap);
+          if (toolCalls.length === 0) {
+            break;
+          }
+
+          // Execute tool calls and continue the agent loop
+          conversation.push({
+            role: "assistant",
+            content: fullText || "",
+            tool_calls: toolCalls.map((tc) => ({
+              id: tc.id,
+              type: "function",
+              function: { name: tc.name, arguments: tc.arguments },
+            })),
+          });
+
+          for (const tc of toolCalls) {
+            emit({ type: "TOOL_CALL_END", toolCallId: tc.id });
+            const result = executeTool(tc.name, tc.arguments, knowledgeBase);
+            emit({ type: "TOOL_CALL_RESULT", toolCallId: tc.id, content: result });
+            conversation.push({
+              role: "tool",
+              tool_call_id: tc.id,
+              content: result,
+            });
+          }
+        }
+
+        emit({ type: "RUN_FINISHED", threadId, runId });
+        controller.close();
+      } catch (err) {
+        emit({
+          type: "RUN_ERROR",
+          message: err instanceof Error ? err.message : "Unknown error",
+        });
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+    },
+  });
+}
