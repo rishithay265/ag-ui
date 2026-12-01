@@ -106,13 +106,31 @@ export default function AgenticChatPage() {
   }, []);
 
   useEffect(() => {
-    if (sessions.length > 0) {
-      localStorage.setItem(STORAGE_KEYS.SESSIONS, JSON.stringify(sessions));
+    try {
+      if (sessions.length > 0) {
+        const sanitized = sessions.map((s) => ({
+          ...s,
+          messages: (s.messages || []).map((m) => ({
+            ...m,
+            attachments: m.attachments?.map((a) => ({
+              ...a,
+              dataUrl: a.dataUrl.length > 50000 ? "" : a.dataUrl,
+            })),
+          })),
+        }));
+        localStorage.setItem(STORAGE_KEYS.SESSIONS, JSON.stringify(sanitized));
+      }
+    } catch {
+      // Ignore storage quota errors
     }
   }, [sessions]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.COMPANIONS, JSON.stringify(companions));
+    try {
+      localStorage.setItem(STORAGE_KEYS.COMPANIONS, JSON.stringify(companions));
+    } catch {
+      // Ignore storage quota errors
+    }
   }, [companions]);
 
   useEffect(() => {
