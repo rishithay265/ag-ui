@@ -184,7 +184,8 @@ export async function POST(req: NextRequest) {
 
         // If Demo Mode is enabled or no API key is configured
         if (demoMode || !apiKey) {
-          const lastUserMsg = [...messages].reverse().find((m) => m.role === "user")?.content || "";
+          const rawLastContent = [...messages].reverse().find((m) => m.role === "user")?.content;
+          const lastUserMsg = typeof rawLastContent === "string" ? rawLastContent : "";
           const msgId = `msg_${Date.now()}`;
 
           if (!demoMode && !apiKey) {
