@@ -4,7 +4,6 @@ import React, { useState, useEffect, useRef } from "react";
 import {
   PanelLeft,
   Plus,
-  Settings,
   Send,
   Square,
   Activity,
@@ -17,27 +16,25 @@ import {
   Database,
   Sparkles,
   MessageSquare,
+  X,
 } from "lucide-react";
 import {
   ChatSession,
   ChatMessage,
   Companion,
   AGUIEventLog,
-  GatewaySettings,
   ToolCallRecord,
 } from "@/lib/types";
 import { DEFAULT_MODEL_ID, NEON_AI_GATEWAY_MODELS } from "@/lib/models";
 import { BUILT_IN_COMPANIONS, DEFAULT_SYSTEM_PROMPT } from "@/lib/companions";
 import { ModelSelector } from "@/components/ModelSelector";
 import { CompanionModal } from "@/components/CompanionModal";
-import { SettingsModal } from "@/components/SettingsModal";
 import { AGUIInspector } from "@/components/AGUIInspector";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
 
 const STORAGE_KEYS = {
   SESSIONS: "agui_chat_sessions_v1",
   COMPANIONS: "agui_chat_companions_v1",
-  SETTINGS: "agui_chat_settings_v1",
 };
 
 function createNewSession(companion?: Companion | null): ChatSession {
@@ -53,18 +50,12 @@ function createNewSession(companion?: Companion | null): ChatSession {
 }
 
 export default function AgenticChatPage() {
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
 
   const [companions, setCompanions] = useState<Companion[]>(BUILT_IN_COMPANIONS);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
-
-  const [settings, setSettings] = useState<GatewaySettings>({
-    apiKey: "",
-    baseUrl: "",
-    demoMode: true,
-  });
 
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
@@ -72,12 +63,18 @@ export default function AgenticChatPage() {
 
   const [companionModalOpen, setCompanionModalOpen] = useState(false);
   const [editingCompanion, setEditingCompanion] = useState<Companion | null>(null);
-  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [systemPromptModalOpen, setSystemPromptModalOpen] = useState(false);
   const [draftSystemPrompt, setDraftSystemPrompt] = useState("");
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Open sidebar by default on desktop, closed on mobile
+  useEffect(() => {
+    if (window.innerWidth >= 768) {
+      setSidebarOpen(true);
+    }
+  }, []);
 
   // Hydrate from localStorage
   useEffect(() => {
@@ -85,10 +82,6 @@ export default function AgenticChatPage() {
       const savedCompanions = localStorage.getItem(STORAGE_KEYS.COMPANIONS);
       if (savedCompanions) {
         setCompanions(JSON.parse(savedCompanions));
-      }
-      const savedSettings = localStorage.getItem(STORAGE_KEYS.SETTINGS);
-      if (savedSettings) {
-        setSettings(JSON.parse(savedSettings));
       }
       const savedSessions = localStorage.getItem(STORAGE_KEYS.SESSIONS);
       if (savedSessions) {
@@ -116,10 +109,6 @@ export default function AgenticChatPage() {
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.COMPANIONS, JSON.stringify(companions));
   }, [companions]);
-
-  useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
-  }, [settings]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -217,9 +206,7 @@ export default function AgenticChatPage() {
           model: activeSession.modelId,
           systemPrompt: activeSession.systemPrompt,
           knowledgeBase: activeCompanion?.knowledgeBase || [],
-          apiKey: settings.apiKey,
-          baseUrl: settings.baseUrl,
-          demoMode: settings.demoMode,
+          demoMode: false,
           messages: updatedMessages.map((m) => ({
             role: m.role,
             content: m.content,
@@ -347,17 +334,35 @@ export default function AgenticChatPage() {
   const activeModel = NEON_AI_GATEWAY_MODELS.find((m) => m.id === activeSession.modelId);
 
   return (
-    <div className="flex h-screen w-full bg-white dark:bg-[#0b0d11] text-slate-900 dark:text-slate-100 overflow-hidden">
+    <div className="flex h-dvh w-full bg-white dark:bg-[#0b0d11] text-slate-900 dark:text-slate-100 overflow-hidden relative">
+      {/* Mobile Sidebar Backdrop */}
+      {sidebarOpen && (
+        <div
+          onClick={() => setSidebarOpen(false)}
+          className="fixed inset-0 z-30 bg-black/40 backdrop-blur-xs md:hidden"
+        />
+      )}
+
       {/* Left Sidebar */}
       {sidebarOpen && (
-        <aside className="w-64 border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#11141b] flex flex-col h-full shrink-0">
-          <div className="p-3 flex items-center justify-between">
+        <aside className="fixed inset-y-0 left-0 z-40 md:static w-72 md:w-64 border-r border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#11141b] flex flex-col h-full shrink-0 shadow-xl md:shadow-none">
+          <div className="p-3 flex items-center gap-2">
             <button
-              onClick={() => handleNewChat(null)}
-              className="flex-1 flex items-center gap-2 px-3 py-2 rounded-xl bg-white dark:bg-[#1a1f29] border border-slate-200 dark:border-slate-800 text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shadow-2xs cursor-pointer"
+              onClick={() => {
+                handleNewChat(null);
+                if (window.innerWidth < 768) setSidebarOpen(false);
+              }}
+              className="flex-1 flex items-center gap-2 px-3 py-2.5 md:py-2 rounded-xl bg-white dark:bg-[#1a1f29] border border-slate-200 dark:border-slate-800 text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shadow-2xs cursor-pointer"
             >
               <Plus className="w-4 h-4 text-emerald-500" />
               <span>New Chat</span>
+            </button>
+            <button
+              onClick={() => setSidebarOpen(false)}
+              className="p-2 rounded-xl text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800 md:hidden cursor-pointer"
+              aria-label="Close sidebar"
+            >
+              <X className="w-4 h-4" />
             </button>
           </div>
 
@@ -443,22 +448,18 @@ export default function AgenticChatPage() {
             </div>
           </div>
 
-          {/* Settings Footer */}
+          {/* Footer */}
           <div className="p-3 border-t border-slate-200 dark:border-slate-800">
-            <button
-              onClick={() => setSettingsModalOpen(true)}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              <div className="flex items-center gap-2">
-                <Settings className="w-4 h-4 text-slate-400" />
-                <span>Neon AI Gateway</span>
-              </div>
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  settings.apiKey || settings.demoMode ? "bg-emerald-500" : "bg-amber-500"
-                }`}
-              />
-            </button>
+            <div className="flex items-center justify-between px-2 py-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="flex items-center gap-1.5 font-medium">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
+                Neon AI Gateway
+              </span>
+              <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                AG-UI
+              </span>
+            </div>
           </div>
         </aside>
       )}
@@ -647,11 +648,6 @@ export default function AgenticChatPage() {
                     <Sparkles className="w-3 h-3 text-emerald-500" />
                     Neon AI Gateway
                   </span>
-                  {settings.demoMode && !settings.apiKey && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400">
-                      Demo Mode
-                    </span>
-                  )}
                 </div>
 
                 {isStreaming ? (
@@ -680,7 +676,15 @@ export default function AgenticChatPage() {
 
       {/* Right AG-UI Inspector */}
       {inspectorOpen && (
-        <AGUIInspector events={events} onClear={() => setEvents([])} />
+        <>
+          <div
+            onClick={() => setInspectorOpen(false)}
+            className="fixed inset-0 z-30 bg-black/40 backdrop-blur-xs lg:hidden"
+          />
+          <div className="fixed inset-y-0 right-0 z-40 lg:static h-full shadow-xl lg:shadow-none">
+            <AGUIInspector events={events} onClear={() => setEvents([])} />
+          </div>
+        </>
       )}
 
       {/* Modals */}
@@ -692,14 +696,6 @@ export default function AgenticChatPage() {
             setEditingCompanion(null);
           }}
           onSave={handleSaveCompanion}
-        />
-      )}
-
-      {settingsModalOpen && (
-        <SettingsModal
-          settings={settings}
-          onClose={() => setSettingsModalOpen(false)}
-          onSave={setSettings}
         />
       )}
 
