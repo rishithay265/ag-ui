@@ -378,12 +378,26 @@ export async function POST(req: NextRequest) {
                 if (!delta) continue;
 
                 if (delta.content) {
-                  if (!textStarted) {
-                    emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
-                    textStarted = true;
+                  let chunkText = "";
+                  if (typeof delta.content === "string") {
+                    chunkText = delta.content;
+                  } else if (Array.isArray(delta.content)) {
+                    for (const block of delta.content) {
+                      if (block?.type === "text" && typeof block.text === "string") {
+                        chunkText += block.text;
+                      } else if (block?.type === "image_url" && block.image_url?.url) {
+                        chunkText += `\n\n![Generated Image](${block.image_url.url})\n\n`;
+                      }
+                    }
                   }
-                  fullText += delta.content;
-                  emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: delta.content });
+                  if (chunkText) {
+                    if (!textStarted) {
+                      emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
+                      textStarted = true;
+                    }
+                    fullText += chunkText;
+                    emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: chunkText });
+                  }
                 }
 
                 if (delta.tool_calls) {
