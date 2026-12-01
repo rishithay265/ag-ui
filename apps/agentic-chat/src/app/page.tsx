@@ -69,6 +69,9 @@ export default function AgenticChatPage() {
   const [editingCompanion, setEditingCompanion] = useState<Companion | null>(null);
   const [systemPromptModalOpen, setSystemPromptModalOpen] = useState(false);
   const [draftSystemPrompt, setDraftSystemPrompt] = useState("");
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingMsgText, setEditingMsgText] = useState("");
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -207,41 +210,13 @@ export default function AgenticChatPage() {
     e.target.value = "";
   };
 
-  const sendMessage = async (textOverride?: string) => {
-    const text = (textOverride ?? input).trim();
-    const currentAttachments = textOverride ? [] : attachments;
-    if ((!text && currentAttachments.length === 0) || !activeSession || isStreaming) return;
+  const handleCopyMessage = (id: string, content: string) => {
+    navigator.clipboard.writeText(content);
+    setCopiedMsgId(id);
+    setTimeout(() => setCopiedMsgId(null), 1800);
+  };
 
-    setInput("");
-    setAttachments([]);
-    const userMsg: ChatMessage = {
-      id: `u_${Date.now()}`,
-      role: "user",
-      content: text,
-      attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
-      createdAt: Date.now(),
-    };
-
-    const assistantMsgId = `a_${Date.now()}`;
-    const assistantMsg: ChatMessage = {
-      id: assistantMsgId,
-      role: "assistant",
-      content: "",
-      model: activeSession.modelId,
-      toolCalls: [],
-      createdAt: Date.now(),
-    };
-
-    const updatedMessages = [...activeSession.messages, userMsg];
-    const isFirstMessage = activeSession.messages.length === 0;
-
-    updateActiveSession((s) => ({
-      ...s,
-      title: isFirstMessage && !s.companionId ? text.slice(0, 36) : s.title,
-      messages: [...updatedMessages, assistantMsg],
-      updatedAt: Date.now(),
-    }));
-
+  const runStreamForMessages = async (historyMessages: ChatMessage[], assistantMsgId: string) => {
     setIsStreaming(true);
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -256,7 +231,7 @@ export default function AgenticChatPage() {
           systemPrompt: activeSession.systemPrompt,
           knowledgeBase: activeCompanion?.knowledgeBase || [],
           demoMode: false,
-          messages: updatedMessages.map((m) => ({
+          messages: historyMessages.map((m) => ({
             role: m.role,
             content: m.content,
             attachments: m.attachments,
@@ -377,6 +352,94 @@ export default function AgenticChatPage() {
       setIsStreaming(false);
       abortControllerRef.current = null;
     }
+  };
+
+  const handleRetry = async (assistantMsgId: string) => {
+    if (!activeSession || isStreaming) return;
+    const idx = activeSession.messages.findIndex((m) => m.id === assistantMsgId);
+    if (idx <= 0) return;
+    const history = activeSession.messages.slice(0, idx);
+    const newAssistantId = `a_${Date.now()}`;
+    const newAssistantMsg: ChatMessage = {
+      id: newAssistantId,
+      role: "assistant",
+      content: "",
+      model: activeSession.modelId,
+      toolCalls: [],
+      createdAt: Date.now(),
+    };
+    updateActiveSession((s) => ({
+      ...s,
+      messages: [...history, newAssistantMsg],
+      updatedAt: Date.now(),
+    }));
+    await runStreamForMessages(history, newAssistantId);
+  };
+
+  const handleSaveEditMessage = async (userMsgId: string) => {
+    if (!activeSession || isStreaming || !editingMsgText.trim()) return;
+    const idx = activeSession.messages.findIndex((m) => m.id === userMsgId);
+    if (idx === -1) return;
+    const updatedUserMsg: ChatMessage = {
+      ...activeSession.messages[idx],
+      content: editingMsgText.trim(),
+    };
+    const history = [...activeSession.messages.slice(0, idx), updatedUserMsg];
+    const newAssistantId = `a_${Date.now()}`;
+    const newAssistantMsg: ChatMessage = {
+      id: newAssistantId,
+      role: "assistant",
+      content: "",
+      model: activeSession.modelId,
+      toolCalls: [],
+      createdAt: Date.now(),
+    };
+    setEditingMsgId(null);
+    setEditingMsgText("");
+    updateActiveSession((s) => ({
+      ...s,
+      messages: [...history, newAssistantMsg],
+      updatedAt: Date.now(),
+    }));
+    await runStreamForMessages(history, newAssistantId);
+  };
+
+  const sendMessage = async (textOverride?: string) => {
+    const text = (textOverride ?? input).trim();
+    const currentAttachments = textOverride ? [] : attachments;
+    if ((!text && currentAttachments.length === 0) || !activeSession || isStreaming) return;
+
+    setInput("");
+    setAttachments([]);
+    const userMsg: ChatMessage = {
+      id: `u_${Date.now()}`,
+      role: "user",
+      content: text,
+      attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
+      createdAt: Date.now(),
+    };
+
+    const assistantMsgId = `a_${Date.now()}`;
+    const assistantMsg: ChatMessage = {
+      id: assistantMsgId,
+      role: "assistant",
+      content: "",
+      model: activeSession.modelId,
+      toolCalls: [],
+      createdAt: Date.now(),
+    };
+
+    const updatedMessages = [...activeSession.messages, userMsg];
+    const isFirstMessage = activeSession.messages.length === 0;
+
+    updateActiveSession((s) => ({
+      ...s,
+      title: isFirstMessage && !s.companionId ? (text || "Attachment").slice(0, 36) : s.title,
+      messages: [...updatedMessages, assistantMsg],
+      updatedAt: Date.now(),
+    }));
+
+    await runStreamForMessages(updatedMessages, assistantMsgId);
   };
 
   if (!activeSession) return null;
@@ -610,7 +673,7 @@ export default function AgenticChatPage() {
                   className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
                 >
                   {msg.role === "user" ? (
-                    <div className="max-w-[85%] sm:max-w-[80%] space-y-2">
+                    <div className="group max-w-[85%] sm:max-w-[80%] space-y-1.5">
                       {msg.attachments && msg.attachments.length > 0 && (
                         <div className="flex flex-wrap justify-end gap-2">
                           {msg.attachments.map((att) =>
@@ -633,10 +696,62 @@ export default function AgenticChatPage() {
                           )}
                         </div>
                       )}
-                      {msg.content && (
-                        <div className="px-4 py-2.5 rounded-2xl bg-slate-900 dark:bg-slate-800 text-white text-[15px] leading-relaxed">
-                          {msg.content}
+                      {editingMsgId === msg.id ? (
+                        <div className="w-full min-w-[260px] sm:min-w-[380px] rounded-2xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 space-y-2">
+                          <textarea
+                            rows={3}
+                            value={editingMsgText}
+                            onChange={(e) => setEditingMsgText(e.target.value)}
+                            className="w-full bg-transparent text-sm text-slate-900 dark:text-slate-100 focus:outline-none resize-y"
+                            autoFocus
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              onClick={() => setEditingMsgId(null)}
+                              className="px-3 py-1 rounded-lg text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              onClick={() => handleSaveEditMessage(msg.id)}
+                              className="px-3 py-1 rounded-lg text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-slate-900 cursor-pointer"
+                            >
+                              Save &amp; Send
+                            </button>
+                          </div>
                         </div>
+                      ) : (
+                        <>
+                          {msg.content && (
+                            <div className="px-4 py-2.5 rounded-2xl bg-slate-900 dark:bg-slate-800 text-white text-[15px] leading-relaxed">
+                              {msg.content}
+                            </div>
+                          )}
+                          <div className="flex justify-end gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                            <button
+                              onClick={() => handleCopyMessage(msg.id, msg.content)}
+                              className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              title="Copy message"
+                            >
+                              {copiedMsgId === msg.id ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <button
+                              onClick={() => {
+                                setEditingMsgId(msg.id);
+                                setEditingMsgText(msg.content);
+                              }}
+                              disabled={isStreaming}
+                              className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                              title="Edit message"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </>
                       )}
                     </div>
                   ) : (
@@ -683,7 +798,37 @@ export default function AgenticChatPage() {
 
                       {/* Assistant Markdown */}
                       {msg.content ? (
-                        <MarkdownRenderer content={msg.content} />
+                        <div className="group space-y-1.5">
+                          <MarkdownRenderer content={msg.content} />
+                          <div className="flex items-center gap-1 pt-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                            <button
+                              onClick={() => handleCopyMessage(msg.id, msg.content)}
+                              className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              title="Copy response"
+                            >
+                              {copiedMsgId === msg.id ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                  <span className="text-emerald-500">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              onClick={() => handleRetry(msg.id)}
+                              disabled={isStreaming}
+                              className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                              title="Retry response"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Retry</span>
+                            </button>
+                          </div>
+                        </div>
                       ) : (
                         isStreaming && (
                           <div className="flex items-center gap-2 text-xs text-slate-400">
