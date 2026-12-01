@@ -17,6 +17,8 @@ import {
   Sparkles,
   MessageSquare,
   X,
+  Paperclip,
+  FileText,
 } from "lucide-react";
 import {
   ChatSession,
@@ -24,6 +26,7 @@ import {
   Companion,
   AGUIEventLog,
   ToolCallRecord,
+  Attachment,
 } from "@/lib/types";
 import { DEFAULT_MODEL_ID, NEON_AI_GATEWAY_MODELS } from "@/lib/models";
 import { BUILT_IN_COMPANIONS, DEFAULT_SYSTEM_PROMPT } from "@/lib/companions";
@@ -58,6 +61,7 @@ export default function AgenticChatPage() {
   const [activeSessionId, setActiveSessionId] = useState<string>("");
 
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [events, setEvents] = useState<AGUIEventLog[]>([]);
 
@@ -68,6 +72,7 @@ export default function AgenticChatPage() {
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Open sidebar by default on desktop, closed on mobile
   useEffect(() => {
@@ -161,15 +166,41 @@ export default function AgenticChatPage() {
     setIsStreaming(false);
   };
 
+  const handleFileAttach = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files) return;
+    for (const file of Array.from(files)) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          setAttachments((prev) => [
+            ...prev,
+            {
+              id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name,
+              mimeType: file.type || "application/octet-stream",
+              dataUrl: reader.result as string,
+            },
+          ]);
+        }
+      };
+      reader.readAsDataURL(file);
+    }
+    e.target.value = "";
+  };
+
   const sendMessage = async (textOverride?: string) => {
     const text = (textOverride ?? input).trim();
-    if (!text || !activeSession || isStreaming) return;
+    const currentAttachments = textOverride ? [] : attachments;
+    if ((!text && currentAttachments.length === 0) || !activeSession || isStreaming) return;
 
     setInput("");
+    setAttachments([]);
     const userMsg: ChatMessage = {
       id: `u_${Date.now()}`,
       role: "user",
       content: text,
+      attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
       createdAt: Date.now(),
     };
 
@@ -210,6 +241,7 @@ export default function AgenticChatPage() {
           messages: updatedMessages.map((m) => ({
             role: m.role,
             content: m.content,
+            attachments: m.attachments,
           })),
         }),
       });
@@ -560,8 +592,34 @@ export default function AgenticChatPage() {
                   className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
                 >
                   {msg.role === "user" ? (
-                    <div className="max-w-[80%] px-4 py-2.5 rounded-2xl bg-slate-900 dark:bg-slate-800 text-white text-[15px] leading-relaxed">
-                      {msg.content}
+                    <div className="max-w-[85%] sm:max-w-[80%] space-y-2">
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <div className="flex flex-wrap justify-end gap-2">
+                          {msg.attachments.map((att) =>
+                            att.mimeType.startsWith("image/") ? (
+                              <img
+                                key={att.id}
+                                src={att.dataUrl}
+                                alt={att.name}
+                                className="max-h-48 rounded-xl border border-slate-200 dark:border-slate-700 object-cover"
+                              />
+                            ) : (
+                              <div
+                                key={att.id}
+                                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-emerald-500" />
+                                <span className="truncate max-w-[160px]">{att.name}</span>
+                              </div>
+                            )
+                          )}
+                        </div>
+                      )}
+                      {msg.content && (
+                        <div className="px-4 py-2.5 rounded-2xl bg-slate-900 dark:bg-slate-800 text-white text-[15px] leading-relaxed">
+                          {msg.content}
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="w-full space-y-3">
@@ -626,8 +684,33 @@ export default function AgenticChatPage() {
         </div>
 
         {/* Bottom Composer */}
-        <div className="px-4 pb-5 pt-2 shrink-0">
+        <div className="px-3 sm:px-4 pb-4 sm:pb-5 pt-2 shrink-0">
           <div className="max-w-3xl mx-auto">
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap gap-2 mb-2">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="relative group flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs"
+                  >
+                    {att.mimeType.startsWith("image/") ? (
+                      <img src={att.dataUrl} alt={att.name} className="w-8 h-8 rounded-lg object-cover" />
+                    ) : (
+                      <FileText className="w-4 h-4 text-emerald-500" />
+                    )}
+                    <span className="max-w-[120px] truncate text-slate-700 dark:text-slate-300">
+                      {att.name}
+                    </span>
+                    <button
+                      onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                      className="p-0.5 rounded-full text-slate-400 hover:text-red-500 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="relative rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#141820] shadow-xs focus-within:ring-2 focus-within:ring-emerald-500/30 transition-shadow">
               <textarea
                 rows={1}
@@ -644,9 +727,25 @@ export default function AgenticChatPage() {
               />
               <div className="absolute bottom-2.5 left-3 right-3 flex items-center justify-between">
                 <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                    title="Attach image, PDF, audio, or video"
+                  >
+                    <Paperclip className="w-4 h-4" />
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept="image/*,.pdf,audio/*,video/*"
+                    onChange={handleFileAttach}
+                    className="hidden"
+                  />
                   <span className="flex items-center gap-1">
                     <Sparkles className="w-3 h-3 text-emerald-500" />
-                    Neon AI Gateway
+                    <span className="hidden sm:inline">Neon AI Gateway</span>
                   </span>
                 </div>
 
@@ -661,7 +760,7 @@ export default function AgenticChatPage() {
                 ) : (
                   <button
                     onClick={() => sendMessage()}
-                    disabled={!input.trim()}
+                    disabled={!input.trim() && attachments.length === 0}
                     className="p-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 disabled:opacity-30 hover:opacity-90 transition-opacity cursor-pointer"
                     title="Send message"
                   >

@@ -6,10 +6,18 @@ export interface ToolCallRecord {
   status: "running" | "completed" | "error";
 }
 
+export interface Attachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
+  attachments?: Attachment[];
   model?: string;
   toolCalls?: ToolCallRecord[];
   createdAt: number;

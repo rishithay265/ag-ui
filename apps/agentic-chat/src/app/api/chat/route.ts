@@ -9,9 +9,17 @@ interface KnowledgeItem {
   content: string;
 }
 
+interface AttachmentPayload {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
 interface IncomingMessage {
   role: "user" | "assistant" | "system" | "tool";
-  content: string;
+  content: string | Array<Record<string, unknown>>;
+  attachments?: AttachmentPayload[];
   tool_call_id?: string;
   tool_calls?: Array<{
     id: string;
@@ -243,9 +251,21 @@ export async function POST(req: NextRequest) {
             ? `\n\nYou have access to ${knowledgeBase.length} knowledge base item(s) (${knowledgeBase.map((k) => k.name).join(", ")}). Use the \`search_knowledge_base\` tool whenever the user asks about them.`
             : "";
 
+        const formattedMessages: IncomingMessage[] = messages.map((m) => {
+          if (m.attachments && m.attachments.length > 0 && typeof m.content === "string") {
+            const parts: Array<Record<string, unknown>> = [];
+            if (m.content) parts.push({ type: "text", text: m.content });
+            for (const att of m.attachments) {
+              parts.push({ type: "image_url", image_url: { url: att.dataUrl } });
+            }
+            return { role: m.role, content: parts };
+          }
+          return { role: m.role, content: m.content };
+        });
+
         const conversation: IncomingMessage[] = [
           { role: "system", content: `${systemPrompt}${kbSummary}`.trim() },
-          ...messages,
+          ...formattedMessages,
         ];
 
         const RESPONSES_ONLY_MODELS = new Set(["gpt-5-3-codex"]);
@@ -254,7 +274,21 @@ export async function POST(req: NextRequest) {
           const responsesEndpoint = `${gatewayRoot}/openai/v1/responses`;
           const inputMessages = [
             ...(systemPrompt ? [{ role: "system", content: `${systemPrompt}${kbSummary}`.trim() }] : []),
-            ...messages.map((m) => ({ role: m.role, content: m.content })),
+            ...messages.map((m) => {
+              if (m.attachments && m.attachments.length > 0 && typeof m.content === "string") {
+                const parts: Array<Record<string, unknown>> = [];
+                if (m.content) parts.push({ type: "input_text", text: m.content });
+                for (const att of m.attachments) {
+                  if (att.mimeType.startsWith("image/")) {
+                    parts.push({ type: "input_image", image_url: att.dataUrl });
+                  } else {
+                    parts.push({ type: "input_file", filename: att.name, file_data: att.dataUrl });
+                  }
+                }
+                return { role: m.role, content: parts };
+              }
+              return { role: m.role, content: m.content };
+            }),
           ];
 
           const response = await fetch(responsesEndpoint, {
