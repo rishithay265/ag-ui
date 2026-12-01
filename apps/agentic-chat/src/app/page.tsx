@@ -62,7 +62,7 @@ export default function AgenticChatPage() {
 
   const [settings, setSettings] = useState<GatewaySettings>({
     apiKey: "",
-    baseUrl: "https://ai-gateway.neon.tech/v1",
+    baseUrl: "",
     demoMode: true,
   });
 

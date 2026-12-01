@@ -12,12 +12,12 @@ interface SettingsModalProps {
 
 export function SettingsModal({ settings, onClose, onSave }: SettingsModalProps) {
   const [apiKey, setApiKey] = useState(settings.apiKey);
-  const [baseUrl, setBaseUrl] = useState(settings.baseUrl || "https://ai-gateway.neon.tech/v1");
+  const [baseUrl, setBaseUrl] = useState(settings.baseUrl || "");
   const [demoMode, setDemoMode] = useState(settings.demoMode);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSave({ apiKey: apiKey.trim(), baseUrl: baseUrl.trim() || "https://ai-gateway.neon.tech/v1", demoMode });
+    onSave({ apiKey: apiKey.trim(), baseUrl: baseUrl.trim(), demoMode });
     onClose();
   };
 
@@ -64,7 +64,7 @@ export function SettingsModal({ settings, onClose, onSave }: SettingsModalProps)
               type="url"
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="https://ai-gateway.neon.tech/v1"
+              placeholder="Uses NEON_AI_GATEWAY_BASE_URL env var if blank"
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
             />
           </div>
