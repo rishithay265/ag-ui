@@ -145,8 +145,22 @@ export async function POST(req: NextRequest) {
     demoMode?: boolean;
   };
 
-  const apiKey = clientApiKey?.trim() || process.env.NEON_AI_GATEWAY_API_KEY || "";
-  const baseUrl = (clientBaseUrl?.trim() || process.env.NEON_AI_GATEWAY_BASE_URL || "https://ai-gateway.neon.tech/v1").replace(/\/+$/, "");
+  const apiKey =
+    clientApiKey?.trim() ||
+    process.env.NEON_AI_GATEWAY_API_KEY ||
+    process.env.NEON_AI_GATEWAY_TOKEN ||
+    "";
+  const rawBaseUrl = (
+    clientBaseUrl?.trim() ||
+    process.env.NEON_AI_GATEWAY_BASE_URL ||
+    "https://ai-gateway.neon.tech"
+  ).replace(/\/+$/, "");
+
+  const gatewayRoot = rawBaseUrl
+    .replace(/\/openai\/v1\/responses$/, "")
+    .replace(/\/v1\/chat\/completions$/, "")
+    .replace(/\/openai\/v1$/, "")
+    .replace(/\/v1$/, "");
 
   const runId = `run_${Date.now()}`;
   const threadId = `thread_${Date.now()}`;
@@ -234,11 +248,86 @@ export async function POST(req: NextRequest) {
           ...messages,
         ];
 
-        const chatEndpoint = baseUrl.endsWith("/chat/completions")
-          ? baseUrl
-          : baseUrl.endsWith("/v1")
-            ? `${baseUrl}/chat/completions`
-            : `${baseUrl}/v1/chat/completions`;
+        const RESPONSES_ONLY_MODELS = new Set(["gpt-5-3-codex"]);
+
+        if (RESPONSES_ONLY_MODELS.has(model)) {
+          const responsesEndpoint = `${gatewayRoot}/openai/v1/responses`;
+          const inputMessages = [
+            ...(systemPrompt ? [{ role: "system", content: `${systemPrompt}${kbSummary}`.trim() }] : []),
+            ...messages.map((m) => ({ role: m.role, content: m.content })),
+          ];
+
+          const response = await fetch(responsesEndpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model,
+              input: inputMessages,
+              tools: [{ type: "web_search" }, { type: "image_generation" }],
+              stream: true,
+            }),
+          });
+
+          if (!response.ok) {
+            const errText = await response.text();
+            throw new Error(`Neon AI Gateway Responses error (${response.status}): ${errText}`);
+          }
+
+          const reader = response.body?.getReader();
+          if (!reader) throw new Error("No response stream from Neon AI Gateway");
+
+          const decoder = new TextDecoder();
+          let buffer = "";
+          const msgId = `msg_${Date.now()}`;
+          let textStarted = false;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith("data:")) continue;
+              const dataStr = trimmed.slice(5).trim();
+              if (!dataStr || dataStr === "[DONE]") continue;
+
+              try {
+                const ev = JSON.parse(dataStr);
+                if (ev.type === "response.output_text.delta" && ev.delta) {
+                  if (!textStarted) {
+                    emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
+                    textStarted = true;
+                  }
+                  emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: ev.delta });
+                } else if (ev.type === "response.output_item.done" && ev.item?.type === "image_generation_call" && ev.item?.result) {
+                  if (!textStarted) {
+                    emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
+                    textStarted = true;
+                  }
+                  const imgMd = `\n\n![Generated Image](data:image/png;base64,${ev.item.result})\n\n`;
+                  emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: imgMd });
+                }
+              } catch {
+                // Ignore malformed SSE chunks
+              }
+            }
+          }
+
+          if (textStarted) {
+            emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
+          }
+          emit({ type: "RUN_FINISHED", threadId, runId });
+          controller.close();
+          return;
+        }
+
+        const chatEndpoint = `${gatewayRoot}/v1/chat/completions`;
 
         for (let step = 0; step < 3; step++) {
           const response = await fetch(chatEndpoint, {

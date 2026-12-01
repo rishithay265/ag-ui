@@ -8,9 +8,22 @@ export interface NeonModel {
   inputPrice: string;
   outputPrice: string;
   openWeights: boolean;
+  apiType?: "chat" | "responses";
 }
 
 export const NEON_AI_GATEWAY_MODELS: NeonModel[] = [
+  {
+    id: "gpt-5-3-codex",
+    name: "GPT-5.3 Codex",
+    lab: "OpenAI",
+    inputs: ["text", "image"],
+    context: "400K",
+    released: "2026",
+    inputPrice: "$1.75",
+    outputPrice: "$14",
+    openWeights: false,
+    apiType: "responses",
+  },
   {
     id: "gpt-6-1-terra",
     name: "GPT-6.1 Terra",

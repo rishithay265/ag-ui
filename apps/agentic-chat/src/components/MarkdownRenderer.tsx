@@ -81,6 +81,19 @@ export function MarkdownRenderer({ content }: { content: string }) {
             {lines.map((line, lIdx) => {
               const trimmed = line.trim();
               if (!trimmed) return <div key={lIdx} className="h-1" />;
+              if (trimmed.startsWith("![")) {
+                const match = trimmed.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+                if (match) {
+                  return (
+                    <img
+                      key={lIdx}
+                      src={match[2]}
+                      alt={match[1] || "Generated image"}
+                      className="my-2 max-w-full rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs"
+                    />
+                  );
+                }
+              }
               if (trimmed.startsWith("### ")) {
                 return (
                   <h3 key={lIdx} className="text-base font-semibold text-slate-900 dark:text-white pt-1">
