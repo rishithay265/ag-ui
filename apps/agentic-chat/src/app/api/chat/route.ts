@@ -234,8 +234,14 @@ export async function POST(req: NextRequest) {
           ...messages,
         ];
 
+        const chatEndpoint = baseUrl.endsWith("/chat/completions")
+          ? baseUrl
+          : baseUrl.endsWith("/v1")
+            ? `${baseUrl}/chat/completions`
+            : `${baseUrl}/v1/chat/completions`;
+
         for (let step = 0; step < 3; step++) {
-          const response = await fetch(`${baseUrl}/chat/completions`, {
+          const response = await fetch(chatEndpoint, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
