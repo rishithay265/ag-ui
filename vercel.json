@@ -1,0 +1,7 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "installCommand": "cd apps/agentic-chat && npm install",
+  "buildCommand": "cd apps/agentic-chat && npm run build",
+  "outputDirectory": "apps/agentic-chat/.next"
+}
