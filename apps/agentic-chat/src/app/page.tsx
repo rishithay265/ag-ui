@@ -19,6 +19,9 @@ import {
   X,
   Paperclip,
   FileText,
+  Copy,
+  Check,
+  RotateCcw,
 } from "lucide-react";
 import {
   ChatSession,
