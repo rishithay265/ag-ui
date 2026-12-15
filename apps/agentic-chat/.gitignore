@@ -1,0 +1,6 @@
+.next
+node_modules
+.env*.local
+tsconfig.tsbuildinfo
+AGENTS.md
+CLAUDE.md

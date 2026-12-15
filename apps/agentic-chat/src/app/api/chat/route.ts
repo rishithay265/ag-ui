@@ -1,4 +1,6 @@
 import { NextRequest } from "next/server";
+import { getUserId } from "@/lib/auth/server";
+import { db, DatabaseNotConfiguredError } from "@/lib/db";
 
 export const runtime = "nodejs";
 
@@ -125,7 +127,20 @@ function encodeSSE(event: Record<string, unknown>): Uint8Array {
   return new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
 }
 
+interface StoredToolCall {
+  id: string;
+  name: string;
+  args: string;
+  result?: string;
+  status: "running" | "completed" | "error";
+}
+
 export async function POST(req: NextRequest) {
+  const userId = await getUserId();
+  if (!userId) {
+    return Response.json({ error: "Sign in to continue." }, { status: 401 });
+  }
+
   const body = await req.json();
   const {
     messages = [],
@@ -135,6 +150,9 @@ export async function POST(req: NextRequest) {
     apiKey: clientApiKey = "",
     baseUrl: clientBaseUrl = "",
     demoMode = false,
+    session,
+    userMessageId,
+    assistantMessageId,
   } = body as {
     messages: IncomingMessage[];
     model: string;
@@ -143,22 +161,114 @@ export async function POST(req: NextRequest) {
     apiKey?: string;
     baseUrl?: string;
     demoMode?: boolean;
+    session?: { id: string; title: string; companionId: string | null };
+    userMessageId?: string;
+    assistantMessageId?: string;
   };
+
+  // Store the chat and the user's message before the run starts, under this user.
+  let sql: Awaited<ReturnType<typeof db>> | null = null;
+  let storageNotice: string | null = null;
+  if (session?.id && userMessageId && assistantMessageId) {
+    try {
+      sql = await db();
+      const owned = await sql`
+        INSERT INTO chat_sessions (id, user_id, title, model_id, companion_id, system_prompt)
+        VALUES (${session.id}, ${userId}, ${String(session.title || "New chat").slice(0, 200)}, ${model},
+                ${session.companionId ?? null}, ${systemPrompt})
+        ON CONFLICT (id) DO UPDATE SET
+          title = EXCLUDED.title, model_id = EXCLUDED.model_id,
+          system_prompt = EXCLUDED.system_prompt, updated_at = now()
+        WHERE chat_sessions.user_id = ${userId}
+        RETURNING id`;
+      if (owned.length === 0) {
+        return Response.json({ error: "That chat belongs to another account." }, { status: 403 });
+      }
+      const lastUser = [...messages].reverse().find((m) => m.role === "user");
+      await sql`
+        INSERT INTO chat_messages (id, session_id, user_id, role, content)
+        VALUES (${userMessageId}, ${session.id}, ${userId}, 'user', ${lastUser?.content ?? ""})
+        ON CONFLICT (id) DO NOTHING`;
+    } catch (err) {
+      sql = null;
+      storageNotice =
+        err instanceof DatabaseNotConfiguredError
+          ? "This chat is not being saved: DATABASE_URL is not set."
+          : "This chat is not being saved: the database request failed.";
+      if (!(err instanceof DatabaseNotConfiguredError)) console.error(err);
+    }
+  }
 
   const apiKey = clientApiKey?.trim() || process.env.NEON_AI_GATEWAY_API_KEY || "";
   const baseUrl = (clientBaseUrl?.trim() || process.env.NEON_AI_GATEWAY_BASE_URL || "https://ai-gateway.neon.tech/v1").replace(/\/+$/, "");
 
   const runId = `run_${Date.now()}`;
-  const threadId = `thread_${Date.now()}`;
+  const threadId = session?.id ?? `thread_${Date.now()}`;
 
   const stream = new ReadableStream({
     async start(controller) {
+      // Everything sent to the client passes through emit, so the stored
+      // assistant message is assembled from the same events.
+      let replyText = "";
+      const toolCalls: StoredToolCall[] = [];
+      let clientGone = false;
+
       const emit = (event: Record<string, unknown>) => {
-        controller.enqueue(encodeSSE({ ...event, timestamp: Date.now() }));
+        if (event.type === "TEXT_MESSAGE_CONTENT" && typeof event.delta === "string") {
+          replyText += event.delta;
+        } else if (event.type === "TOOL_CALL_START") {
+          toolCalls.push({
+            id: String(event.toolCallId),
+            name: String(event.toolCallName),
+            args: "",
+            status: "running",
+          });
+        } else if (event.type === "TOOL_CALL_ARGS") {
+          const tc = toolCalls.find((t) => t.id === event.toolCallId);
+          if (tc) tc.args += String(event.delta ?? "");
+        } else if (event.type === "TOOL_CALL_RESULT") {
+          const tc = toolCalls.find((t) => t.id === event.toolCallId);
+          if (tc) {
+            tc.result = String(event.content ?? "");
+            tc.status = "completed";
+          }
+        } else if (event.type === "RUN_ERROR") {
+          replyText += `\n\n> **Error:** ${String(event.message ?? "Unknown error")}`;
+        }
+        if (clientGone) return;
+        try {
+          controller.enqueue(encodeSSE({ ...event, timestamp: Date.now() }));
+        } catch {
+          // The reader stopped (the Stop button, a closed tab): keep what arrived.
+          clientGone = true;
+        }
+      };
+
+      const finish = async () => {
+        if (sql && session?.id && assistantMessageId && (replyText || toolCalls.length > 0)) {
+          try {
+            await sql`
+              INSERT INTO chat_messages (id, session_id, user_id, role, content, model, tool_calls)
+              VALUES (${assistantMessageId}, ${session.id}, ${userId}, 'assistant', ${replyText}, ${model},
+                      ${JSON.stringify(toolCalls)}::jsonb)
+              ON CONFLICT (id) DO NOTHING`;
+            await sql`UPDATE chat_sessions SET updated_at = now() WHERE id = ${session.id} AND user_id = ${userId}`;
+          } catch (err) {
+            console.error(err);
+          }
+        }
+        if (!clientGone) {
+          try {
+            controller.close();
+          } catch {
+            // Already closed.
+          }
+        }
       };
 
       try {
         emit({ type: "RUN_STARTED", threadId, runId, model });
+        if (storageNotice) emit({ type: "CUSTOM", name: "storage_notice", value: storageNotice });
 
         // If Demo Mode is enabled or no API key is configured
         if (demoMode || !apiKey) {
@@ -174,7 +284,7 @@ export async function POST(req: NextRequest) {
             emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: notice });
             emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
             emit({ type: "RUN_FINISHED", threadId, runId });
-            controller.close();
+            await finish();
             return;
           }
 
@@ -205,7 +315,7 @@ export async function POST(req: NextRequest) {
           emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
           const demoReply =
             `**[Demo Agent Mode · ${model}]**\n\n` +
-            `I received your message: *"${lastUserMsg}"*.\n\n` +
+            `I received your message: "${lastUserMsg}".\n\n` +
             (shouldSearchKB
               ? `I searched your Companion's **${knowledgeBase.length} knowledge base item(s)** using the \`search_knowledge_base\` AG-UI tool.\n\n`
               : "") +
@@ -219,7 +329,7 @@ export async function POST(req: NextRequest) {
           }
           emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
           emit({ type: "RUN_FINISHED", threadId, runId });
-          controller.close();
+          await finish();
           return;
         }
 
@@ -367,13 +477,13 @@ export async function POST(req: NextRequest) {
         }
 
         emit({ type: "RUN_FINISHED", threadId, runId });
-        controller.close();
+        await finish();
       } catch (err) {
         emit({
           type: "RUN_ERROR",
           message: err instanceof Error ? err.message : "Unknown error",
         });
-        controller.close();
+        await finish();
       }
     },
   });
