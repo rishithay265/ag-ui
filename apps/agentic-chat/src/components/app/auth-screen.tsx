@@ -85,6 +85,23 @@ export function AuthScreen({ mode }: { mode: Mode }) {
     }
   };
 
+  const google = async () => {
+    setErrors({});
+    setBusy(true);
+    try {
+      const result = await authClient.signIn.social({
+        provider: "google",
+        callbackURL: `${window.location.origin}/chat`,
+      });
+      const error = (result as { error?: { message?: string; code?: string } | null } | undefined)?.error;
+      if (error) throw Object.assign(new Error(error.message || ""), { code: error.code });
+      // On success the browser is already on its way to Google.
+    } catch (err) {
+      setErrors({ form: messageFor(err, mode) });
+      setBusy(false);
+    }
+  };
+
   return (
     <main className="grid min-h-dvh bg-background lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
       <section className="flex flex-col px-6 py-6 sm:px-10">
@@ -97,7 +114,22 @@ export function AuthScreen({ mode }: { mode: Mode }) {
           <h1 className="text-3xl font-medium leading-tight">{copy.title}</h1>
           <p className="mt-2 text-base text-muted-foreground">{copy.lead}</p>
 
-          <form onSubmit={submit} noValidate className="mt-8 flex flex-col gap-4">
+          <Button type="button" variant="outline" size="lg" disabled={busy} onClick={google} className="mt-8 w-full">
+            <svg viewBox="0 0 24 24" className="size-4" aria-hidden>
+              <path fill="#4285F4" d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.5a5.5 5.5 0 0 1-2.4 3.6v3h3.9c2.300-2.100 3.500-5.200 3.500-8.700z" />
+              <path fill="#34A853" d="M12 24c3.200 0 6-1.100 8-2.900l-3.900-3c-1.100.7-2.500 1.200-4.100 1.200-3.100 0-5.800-2.100-6.700-5H1.300v3.100A12 12 0 0 0 12 24z" />
+              <path fill="#FBBC05" d="M5.300 14.300a7.200 7.200 0 0 1 0-4.600V6.600H1.300a12 12 0 0 0 0 10.800l4-3.100z" />
+              <path fill="#EA4335" d="M12 4.800c1.800 0 3.300.6 4.600 1.800l3.400-3.400A12 12 0 0 0 1.300 6.600l4 3.100c.9-2.900 3.600-4.900 6.700-4.900z" />
+            </svg>
+            Continue with Google
+          </Button>
+          <div className="mt-6 flex items-center gap-3 text-sm text-muted-foreground" aria-hidden>
+            <span className="h-px flex-1 bg-border" />
+            or
+            <span className="h-px flex-1 bg-border" />
+          </div>
+
+          <form onSubmit={submit} noValidate className="mt-6 flex flex-col gap-4">
             {mode === "sign-up" && (
               <Input
                 label="Name"
