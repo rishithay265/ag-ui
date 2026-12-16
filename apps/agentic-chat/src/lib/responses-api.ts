@@ -21,7 +21,10 @@ export const RESPONSES_ONLY = new Set<string>();
 
 /** Does this gateway error say the model only works on another endpoint? */
 export function needsResponsesApi(status: number, body: string): boolean {
-  return status === 400 && /not available on the chat_completions endpoint|use the responses (api|endpoint)/i.test(body);
+  return (
+    status === 400 &&
+    /not available on the chat_completions endpoint|use (the )?responses (api|endpoint)|use \/v1\/responses|(not supported|unsupported)[^"]*chat\/completions/i.test(body)
+  );
 }
 
 /** Chat tool definitions ({type, function:{...}}) in the flat Responses shape. */
