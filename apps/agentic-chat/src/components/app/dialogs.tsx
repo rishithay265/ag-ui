@@ -3,7 +3,8 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { FileText, Plus, Upload, X } from "lucide-react";
 import type { Companion, GatewaySettings, KnowledgeItem } from "@/lib/types";
-import { DEFAULT_MODEL_ID, NEON_AI_GATEWAY_MODELS } from "@/lib/models";
+import { DEFAULT_MODEL_ID } from "@/lib/models";
+import { BUILT_IN_CATALOG, type CatalogModel } from "@/lib/model-catalog";
 import {
   Dialog,
   DialogContent,
@@ -193,7 +194,9 @@ export function CompanionDialog({
   companion,
   onSave,
   onDelete,
+  catalog = BUILT_IN_CATALOG,
 }: {
+  catalog?: CatalogModel[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** The companion being edited, or null to create one. */
@@ -314,9 +317,9 @@ export function CompanionDialog({
                 onChange={(e) => setDraft({ ...draft, preferredModelId: e.target.value })}
                 className={cn(fieldClass, "h-10 py-0")}
               >
-                {NEON_AI_GATEWAY_MODELS.map((m) => (
+                {catalog.map((m) => (
                   <option key={m.id} value={m.id} className="bg-popover text-popover-foreground">
-                    {m.name} · {m.lab}
+                    {m.name} · {m.provider}
                   </option>
                 ))}
               </select>

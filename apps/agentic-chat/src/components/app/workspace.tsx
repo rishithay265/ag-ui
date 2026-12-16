@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import {
@@ -26,7 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { authClient } from "@/lib/auth/client";
-import { NEON_AI_GATEWAY_MODELS } from "@/lib/models";
+import { BUILT_IN_CATALOG, findModel, type CatalogModel } from "@/lib/model-catalog";
 import type { Attachment, Companion } from "@/lib/types";
 import { MAX_ATTACHMENTS, MAX_BINARY_CHARS, isBinary } from "@/lib/attachments";
 import { readAttachment } from "@/lib/read-attachment";
@@ -64,17 +64,44 @@ import { CompanionDialog, SettingsDialog, SystemPromptDialog } from "./dialogs";
 import { Inspector } from "./inspector";
 import { Logo } from "./logo";
 import { Thread } from "./thread";
+import { ModelPicker } from "./model-picker";
+import { ImageViewerProvider } from "./image-viewer";
 import { useToast } from "./providers";
 import { useWorkspace } from "./use-workspace";
 
 export type WorkspaceUser = { name: string; email: string; image: string | null };
 
-const MODELS = NEON_AI_GATEWAY_MODELS.map((m) => ({ value: m.id, label: m.name }));
-
-function contextLimit(modelId: string) {
-  const raw = NEON_AI_GATEWAY_MODELS.find((m) => m.id === modelId)?.context ?? "200K";
-  const n = parseFloat(raw);
-  return Math.round(n * (/m/i.test(raw) ? 1_000_000 : 1_000));
+/** The gateway's own model list, with the built-in list until it arrives or if it fails. */
+function useModels(apiKey: string, baseUrl: string) {
+  const [state, setState] = useState<{ models: CatalogModel[]; source: "gateway" | "built-in"; loading: boolean }>({
+    models: BUILT_IN_CATALOG,
+    source: "built-in",
+    loading: true,
+  });
+  useEffect(() => {
+    let cancelled = false;
+    setState((s) => ({ ...s, loading: true }));
+    const headers: Record<string, string> = {};
+    if (apiKey.trim()) {
+      headers["x-gateway-key"] = apiKey.trim();
+      if (baseUrl.trim()) headers["x-gateway-base"] = baseUrl.trim();
+    }
+    fetch("/api/models", { headers })
+      .then((r) => r.json())
+      .then((data: { models?: CatalogModel[]; source?: "gateway" | "built-in" }) => {
+        if (cancelled) return;
+        setState({
+          models: data.models?.length ? data.models : BUILT_IN_CATALOG,
+          source: data.source ?? "built-in",
+          loading: false,
+        });
+      })
+      .catch(() => !cancelled && setState({ models: BUILT_IN_CATALOG, source: "built-in", loading: false }));
+    return () => {
+      cancelled = true;
+    };
+  }, [apiKey, baseUrl]);
+  return state;
 }
 
 const tokens = (text: string) => Math.ceil(text.length / 4);
@@ -105,6 +132,12 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
   });
 
   const { active, activeCompanion } = ws;
+  const catalog = useModels(ws.settings.apiKey, ws.settings.baseUrl);
+  const contextLimit = (id: string) => findModel(catalog.models, id)?.context ?? 200_000;
+  const chatImages = useMemo(
+    () => (active?.messages ?? []).flatMap((m) => (m.attachments ?? []).filter((a) => a.kind === "image")),
+    [active?.messages]
+  );
   const chats = ws.sessions.filter((s) => s.stored || s.messages.length > 0);
   const firstName = user.name.split(/\s+/)[0];
 
@@ -220,17 +253,17 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
         icon: MessageSquare,
         onSelect: () => void ws.selectSession(s.id),
       })),
-      ...NEON_AI_GATEWAY_MODELS.map((m) => ({
+      ...catalog.models.map((m) => ({
         id: `model-${m.id}`,
         label: `Use ${m.name}`,
         group: "Models",
         icon: Cpu,
-        keywords: [m.lab, m.id],
+        keywords: [m.provider, m.id],
         onSelect: () => active && ws.updateSessionMeta(active.id, { modelId: m.id }),
       })),
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ws.companions, ws.sessions, active?.id, inspectorOpen, resolvedTheme]
+    [ws.companions, ws.sessions, active?.id, inspectorOpen, resolvedTheme, catalog.models]
   );
 
   if (!active) return null;
@@ -460,16 +493,29 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
               void addFiles(Array.from(e.dataTransfer.files));
             }}
           >
+            <ImageViewerProvider
+              images={chatImages}
+              useInPrompt={(image) => {
+                setAttachments((list) =>
+                  list.some((x) => x.data === image.data)
+                    ? list
+                    : [...list, { ...image, id: `att_${crypto.randomUUID()}` }]
+                );
+                document.querySelector<HTMLTextAreaElement>("form textarea")?.focus();
+              }}
+            >
             <Thread
-              messages={active.messages}
-              companion={activeCompanion}
-              isStreaming={ws.isStreaming}
-              loading={!active.loaded}
-              firstName={firstName}
-              onPrompt={send}
-              onRetry={ws.retry}
-              onEdit={ws.editMessage}
-            />
+                messages={active.messages}
+                companion={activeCompanion}
+                isStreaming={ws.isStreaming}
+                loading={!active.loaded}
+                firstName={firstName}
+                onPrompt={send}
+                onRetry={ws.retry}
+                onEdit={ws.editMessage}
+                catalog={catalog.models}
+              />
+            </ImageViewerProvider>
             <div className="shrink-0 px-3 pb-3 sm:px-4 sm:pb-4">
               <div className="mx-auto w-full max-w-3xl">
                 <input
@@ -520,9 +566,6 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
                   }}
                   value={draft}
                   onValueChange={setDraft}
-                  models={MODELS}
-                  model={active.modelId}
-                  onModelChange={(modelId) => ws.updateSessionMeta(active.id, { modelId })}
                   actions={[
                     {
                       value: "attach",
@@ -555,7 +598,19 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
                     if (action === "companion") setCompanionDialog({ open: true, companion: null });
                     if (action === "settings") setSettingsOpen(true);
                   }}
-                  leadingAction={<ContextMeter segments={segments} limit={contextLimit(active.modelId)} />}
+                  leadingAction={
+                    <>
+                      <ContextMeter segments={segments} limit={contextLimit(active.modelId)} />
+                      <ModelPicker
+                        models={catalog.models}
+                        value={active.modelId}
+                        onChange={(modelId) => ws.updateSessionMeta(active.id, { modelId })}
+                        source={catalog.source}
+                        loading={catalog.loading}
+                        disabled={ws.isStreaming}
+                      />
+                    </>
+                  }
                   onSubmit={(value) => send(value)}
                   loading={ws.isStreaming}
                   onStop={ws.stop}
@@ -597,6 +652,7 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
         companion={companionDialog.companion}
         onSave={(c) => void ws.saveCompanion(c)}
         onDelete={(id) => void ws.deleteCompanion(id)}
+        catalog={catalog.models}
       />
     </AnimatedSidebarProvider>
   );

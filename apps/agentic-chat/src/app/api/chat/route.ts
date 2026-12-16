@@ -2,7 +2,8 @@ import { NextRequest } from "next/server";
 import { getUserId } from "@/lib/auth/server";
 import { db, DatabaseNotConfiguredError } from "@/lib/db";
 import { MAX_BINARY_CHARS, isBinary, sanitizeAttachments, toModelContent } from "@/lib/attachments";
-import { NEON_AI_GATEWAY_MODELS } from "@/lib/models";
+import { resolveGateway } from "@/lib/gateway";
+import { BUILT_IN_CATALOG, isImageModel, prettyName } from "@/lib/model-catalog";
 import type { Attachment } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -277,14 +278,7 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // A key typed in the browser may choose its own gateway address. The server's
-  // own key is only ever sent to the server's own address.
-  const envBaseUrl = process.env.NEON_AI_GATEWAY_BASE_URL?.trim() || "";
-  const ownKey = clientApiKey?.trim() || "";
-  const apiKey = ownKey || process.env.NEON_AI_GATEWAY_API_KEY || "";
-  // Neon gives the gateway address without a path; the OpenAI-style routes live under /v1.
-  const rawBaseUrl = ((ownKey && clientBaseUrl?.trim()) || envBaseUrl).replace(/\/+$/, "");
-  const baseUrl = rawBaseUrl && !/\/v\d+$/.test(rawBaseUrl) ? `${rawBaseUrl}/v1` : rawBaseUrl;
+  const { apiKey, baseUrl } = resolveGateway(clientApiKey, clientBaseUrl);
 
   const runId = `run_${Date.now()}`;
   const threadId = session?.id ?? `thread_${Date.now()}`;
@@ -450,7 +444,11 @@ export async function POST(req: NextRequest) {
             ? `\n\nYou have access to ${knowledgeBase.length} knowledge base item(s) (${knowledgeBase.map((k) => k.name).join(", ")}). Use the \`search_knowledge_base\` tool whenever the user asks about them.`
             : "";
 
-        const inputs = NEON_AI_GATEWAY_MODELS.find((m) => m.id === model)?.inputs ?? ["text", "image"];
+        const known = BUILT_IN_CATALOG.find((m) => m.id === model);
+        const inputs = known?.inputs ?? ["text", "image", "pdf"];
+        const makesImages = isImageModel(known ?? { id: model, name: prettyName(model), outputs: [] });
+        // Image models often reject tools, and some gateways need image output asked for.
+        let askForImages = makesImages;
         const accepts = { image: inputs.includes("image"), pdf: inputs.includes("pdf") };
         const conversation: IncomingMessage[] = [
           { role: "system", content: `${systemPrompt}${kbSummary}`.trim() },
@@ -470,10 +468,18 @@ export async function POST(req: NextRequest) {
             body: JSON.stringify({
               model,
               messages: conversation,
-              tools: AGENT_TOOLS,
+              ...(makesImages ? {} : { tools: AGENT_TOOLS }),
+              ...(askForImages ? { modalities: ["image", "text"] } : {}),
               stream: true,
             }),
           });
+
+          if (!response.ok && response.status === 400 && askForImages) {
+            // This gateway does not take the modalities field: ask again without it.
+            askForImages = false;
+            step--;
+            continue;
+          }
 
           if (!response.ok) {
             const errText = await response.text();
@@ -679,6 +685,7 @@ export async function POST(req: NextRequest) {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     },
   });
 }
