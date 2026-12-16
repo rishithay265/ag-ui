@@ -129,6 +129,8 @@ export interface PromptInputProps extends Omit<
   maxRows?: number;
   /** Extra controls placed between the add menu and the model menu. */
   leadingAction?: ReactNode;
+  /** Lets an empty prompt be sent, e.g. when files are attached. Default: false */
+  allowEmpty?: boolean;
   /** Override any built-in string. */
   labels?: Partial<PromptInputMessages>;
   /** Classes merged onto the form element. */
@@ -153,6 +155,7 @@ export function PromptInput({
   minRows = 2,
   maxRows = 8,
   leadingAction,
+  allowEmpty = false,
   labels,
   className,
   disabled,
@@ -176,7 +179,7 @@ export function PromptInput({
   const currentModel = models.find(
     (option) => option.value === currentModelValue,
   );
-  const canSubmit = Boolean(currentValue.trim()) && !disabled && !loading;
+  const canSubmit = (allowEmpty || Boolean(currentValue.trim())) && !disabled && !loading;
 
   // Slash commands: the word before the caret, when it starts with `/`.
   const [caret, setCaret] = useState(currentValue.length);
@@ -258,7 +261,7 @@ export function PromptInput({
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
     const prompt = currentValue.trim();
-    if (!prompt || disabled || loading) return;
+    if ((!prompt && !allowEmpty) || disabled || loading) return;
 
     onSubmit?.(prompt, currentModelValue);
     if (value === undefined) setInternalValue("");

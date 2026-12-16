@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import {
@@ -10,7 +10,9 @@ import {
   Cpu,
   LogOut,
   MessageSquare,
+  FileText,
   MoreHorizontal,
+  Paperclip,
   PanelLeft,
   Pencil,
   Plus,
@@ -21,10 +23,13 @@ import {
   SunMoon,
   Trash2,
   TriangleAlert,
+  X,
 } from "lucide-react";
 import { authClient } from "@/lib/auth/client";
 import { NEON_AI_GATEWAY_MODELS } from "@/lib/models";
-import type { Companion } from "@/lib/types";
+import type { Attachment, Companion } from "@/lib/types";
+import { MAX_ATTACHMENTS, MAX_BINARY_CHARS, isBinary } from "@/lib/attachments";
+import { readAttachment } from "@/lib/read-attachment";
 import {
   AnimatedSidebar,
   AnimatedSidebarContent,
@@ -59,6 +64,7 @@ import { CompanionDialog, SettingsDialog, SystemPromptDialog } from "./dialogs";
 import { Inspector } from "./inspector";
 import { Logo } from "./logo";
 import { Thread } from "./thread";
+import { useToast } from "./providers";
 import { useWorkspace } from "./use-workspace";
 
 export type WorkspaceUser = { name: string; email: string; image: string | null };
@@ -85,7 +91,10 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
   const ws = useWorkspace();
   const router = useRouter();
   const { resolvedTheme, setTheme } = useTheme();
+  const { toast } = useToast();
   const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -107,7 +116,36 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
 
   const send = (text: string) => {
     setDraft("");
-    void ws.send(text);
+    setAttachments([]);
+    void ws.send(text, attachments);
+  };
+
+  const addFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    const next = [...attachments];
+    for (const file of files) {
+      if (next.length >= MAX_ATTACHMENTS) {
+        toast({ title: `You can attach up to ${MAX_ATTACHMENTS} files to a message`, status: "error" });
+        break;
+      }
+      const result = await readAttachment(file);
+      if ("error" in result) {
+        toast({ title: "File not attached", description: result.error, status: "error" });
+        continue;
+      }
+      const binary = [...next, result.attachment].filter(isBinary).reduce((sum, a) => sum + a.data.length, 0);
+      if (binary > MAX_BINARY_CHARS) {
+        toast({
+          title: "File not attached",
+          description: `${file.name} would take this message over the size limit for images and PDFs.`,
+          status: "error",
+        });
+        continue;
+      }
+      next.push(result.attachment);
+    }
+    setAttachments(next);
+    if (fileRef.current) fileRef.current.value = "";
   };
 
   const segments = useMemo(
@@ -410,7 +448,18 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
         )}
 
         <div className="flex min-h-0 flex-1">
-          <section aria-label="Chat" className="flex min-w-0 flex-1 flex-col">
+          <section
+            aria-label="Chat"
+            className="flex min-w-0 flex-1 flex-col"
+            onDragOver={(e) => {
+              if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+            }}
+            onDrop={(e) => {
+              if (e.dataTransfer.files.length === 0) return;
+              e.preventDefault();
+              void addFiles(Array.from(e.dataTransfer.files));
+            }}
+          >
             <Thread
               messages={active.messages}
               companion={activeCompanion}
@@ -421,13 +470,64 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
             />
             <div className="shrink-0 px-3 pb-3 sm:px-4 sm:pb-4">
               <div className="mx-auto w-full max-w-3xl">
+                <input
+                  ref={fileRef}
+                  type="file"
+                  multiple
+                  accept="image/*,application/pdf,text/*,.md,.csv,.json,.sql,.ts,.tsx,.js,.py,.yaml,.yml,.log"
+                  className="sr-only"
+                  tabIndex={-1}
+                  aria-label="Attach files"
+                  onChange={(e) => void addFiles(Array.from(e.target.files ?? []))}
+                />
+                {attachments.length > 0 && (
+                  <ul aria-label="Attached files" className="mb-2 flex flex-wrap gap-2">
+                    {attachments.map((a) => (
+                      <li
+                        key={a.id}
+                        className="flex h-12 max-w-56 items-center gap-2 rounded-xl border border-border bg-card py-1 pr-1 pl-1.5"
+                      >
+                        {a.kind === "image" ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={a.data} alt="" className="size-9 shrink-0 rounded-lg object-cover" />
+                        ) : (
+                          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted">
+                            <FileText className="size-4 text-muted-foreground" aria-hidden />
+                          </span>
+                        )}
+                        <span className="min-w-0 truncate text-[13px]">{a.name}</span>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${a.name}`}
+                          onClick={() => setAttachments((list) => list.filter((x) => x.id !== a.id))}
+                          className="grid size-9 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                        >
+                          <X className="size-4" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 <PromptInput
+                  allowEmpty={attachments.length > 0}
+                  onPaste={(e) => {
+                    const files = Array.from(e.clipboardData.files);
+                    if (files.length === 0) return;
+                    e.preventDefault();
+                    void addFiles(files);
+                  }}
                   value={draft}
                   onValueChange={setDraft}
                   models={MODELS}
                   model={active.modelId}
                   onModelChange={(modelId) => ws.updateSessionMeta(active.id, { modelId })}
                   actions={[
+                    {
+                      value: "attach",
+                      label: "Attach files",
+                      description: "Images, PDFs and text files",
+                      icon: <Paperclip />,
+                    },
                     {
                       value: "prompt",
                       label: "Edit system prompt",
@@ -448,6 +548,7 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
                     },
                   ]}
                   onAction={(action) => {
+                    if (action === "attach") fileRef.current?.click();
                     if (action === "prompt") setPromptOpen(true);
                     if (action === "companion") setCompanionDialog({ open: true, companion: null });
                     if (action === "settings") setSettingsOpen(true);

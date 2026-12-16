@@ -1,6 +1,5 @@
 import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
-import { readFileSync } from "node:fs";
-import path from "node:path";
+import { SCHEMA } from "./schema";
 
 let client: NeonQueryFunction<false, false> | null = null;
 let schemaReady: Promise<void> | null = null;
@@ -12,15 +11,7 @@ export class DatabaseNotConfiguredError extends Error {
 }
 
 async function applySchema(sql: NeonQueryFunction<false, false>) {
-  const file = readFileSync(path.join(process.cwd(), "db", "schema.sql"), "utf8");
-  const statements = file
-    .split("\n")
-    .filter((line) => !line.trim().startsWith("--"))
-    .join("\n")
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const statement of statements) {
+  for (const statement of SCHEMA) {
     await sql.query(statement);
   }
 }

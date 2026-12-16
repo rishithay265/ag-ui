@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AGUIEventLog,
+  Attachment,
   ChatMessage,
   ChatSession,
   Companion,
@@ -11,6 +12,7 @@ import type {
 } from "@/lib/types";
 import { DEFAULT_MODEL_ID } from "@/lib/models";
 import { BUILT_IN_COMPANIONS, DEFAULT_SYSTEM_PROMPT } from "@/lib/companions";
+import { MAX_BINARY_CHARS, isBinary } from "@/lib/attachments";
 import { useToast } from "./providers";
 
 /** A chat in the sidebar. Its messages load the first time it is opened. */
@@ -221,11 +223,17 @@ export function useWorkspace() {
   }, []);
 
   const send = useCallback(
-    async (raw: string) => {
+    async (raw: string, attachments: Attachment[] = []) => {
       const text = raw.trim();
-      if (!text || !active || isStreaming) return;
+      if ((!text && attachments.length === 0) || !active || isStreaming) return;
       const sessionId = active.id;
-      const userMsg: ChatMessage = { id: uid("u"), role: "user", content: text, createdAt: Date.now() };
+      const userMsg: ChatMessage = {
+        id: uid("u"),
+        role: "user",
+        content: text,
+        attachments: attachments.length ? attachments : undefined,
+        createdAt: Date.now(),
+      };
       const assistantId = uid("a");
       const assistantMsg: ChatMessage = {
         id: assistantId,
@@ -236,7 +244,7 @@ export function useWorkspace() {
         createdAt: Date.now() + 1,
       };
       const history = [...active.messages, userMsg];
-      const title = active.messages.length === 0 && !active.companionId ? text.slice(0, 60) : active.title;
+      const title = active.messages.length === 0 && !active.companionId ? (text || attachments[0]?.name || "New chat").slice(0, 60) : active.title;
 
       patchSession(sessionId, (s) => ({
         ...s,
@@ -255,6 +263,25 @@ export function useWorkspace() {
           ...s,
           messages: s.messages.map((m) => (m.id === assistantId ? fn(m) : m)),
         }));
+
+      // Images and PDFs from earlier turns go along while they fit; the newest are kept first.
+      let budget = MAX_BINARY_CHARS;
+      const outgoing = [...history]
+        .reverse()
+        .map((m) => {
+          const kept: Attachment[] = [];
+          let note = "";
+          for (const a of m.attachments ?? []) {
+            if (!isBinary(a) || a.data.length <= budget) {
+              if (isBinary(a)) budget -= a.data.length;
+              kept.push(a);
+            } else {
+              note += `\n\n[Earlier attachment not resent: ${a.name}]`;
+            }
+          }
+          return { role: m.role, content: m.content + note, attachments: kept.length ? kept : undefined };
+        })
+        .reverse();
 
       setIsStreaming(true);
       const controller = new AbortController();
@@ -275,7 +302,7 @@ export function useWorkspace() {
             session: { id: sessionId, title, companionId: active.companionId },
             userMessageId: userMsg.id,
             assistantMessageId: assistantId,
-            messages: history.map((m) => ({ role: m.role, content: m.content })),
+            messages: outgoing,
           }),
         });
         if (res.status === 401) {

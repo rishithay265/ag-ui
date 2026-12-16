@@ -1,6 +1,9 @@
 import { NextRequest } from "next/server";
 import { getUserId } from "@/lib/auth/server";
 import { db, DatabaseNotConfiguredError } from "@/lib/db";
+import { MAX_BINARY_CHARS, isBinary, sanitizeAttachments, toModelContent } from "@/lib/attachments";
+import { NEON_AI_GATEWAY_MODELS } from "@/lib/models";
+import type { Attachment } from "@/lib/types";
 
 export const runtime = "nodejs";
 
@@ -13,7 +16,8 @@ interface KnowledgeItem {
 
 interface IncomingMessage {
   role: "user" | "assistant" | "system" | "tool";
-  content: string;
+  content: string | ReturnType<typeof toModelContent>;
+  attachments?: Attachment[];
   tool_call_id?: string;
   tool_calls?: Array<{
     id: string;
@@ -166,6 +170,19 @@ export async function POST(req: NextRequest) {
     assistantMessageId?: string;
   };
 
+  // Attachments arrive on user messages. Keep well-formed ones, within the size budget.
+  let binaryChars = 0;
+  const cleaned = messages.map((m) => {
+    const text = typeof m.content === "string" ? m.content : "";
+    const attachments = m.role === "user" ? sanitizeAttachments(m.attachments) : [];
+    binaryChars += attachments.filter(isBinary).reduce((sum, a) => sum + a.data.length, 0);
+    return { ...m, content: text, attachments };
+  });
+  if (binaryChars > MAX_BINARY_CHARS) {
+    return Response.json({ error: "The attached files are too large to send together." }, { status: 413 });
+  }
+  const lastUserMessage = [...cleaned].reverse().find((m) => m.role === "user");
+
   // Store the chat and the user's message before the run starts, under this user.
   let sql: Awaited<ReturnType<typeof db>> | null = null;
   let storageNotice: string | null = null;
@@ -184,10 +201,10 @@ export async function POST(req: NextRequest) {
       if (owned.length === 0) {
         return Response.json({ error: "That chat belongs to another account." }, { status: 403 });
       }
-      const lastUser = [...messages].reverse().find((m) => m.role === "user");
       await sql`
-        INSERT INTO chat_messages (id, session_id, user_id, role, content)
-        VALUES (${userMessageId}, ${session.id}, ${userId}, 'user', ${lastUser?.content ?? ""})
+        INSERT INTO chat_messages (id, session_id, user_id, role, content, attachments)
+        VALUES (${userMessageId}, ${session.id}, ${userId}, 'user', ${lastUserMessage?.content ?? ""},
+                ${JSON.stringify(lastUserMessage?.attachments ?? [])}::jsonb)
         ON CONFLICT (id) DO NOTHING`;
     } catch (err) {
       sql = null;
@@ -272,7 +289,8 @@ export async function POST(req: NextRequest) {
 
         // If Demo Mode is enabled or no API key is configured
         if (demoMode || !apiKey) {
-          const lastUserMsg = [...messages].reverse().find((m) => m.role === "user")?.content || "";
+          const lastUserMsg = lastUserMessage?.content || "";
+          const attached = lastUserMessage?.attachments ?? [];
           const msgId = `msg_${Date.now()}`;
 
           if (!demoMode && !apiKey) {
@@ -315,7 +333,10 @@ export async function POST(req: NextRequest) {
           emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
           const demoReply =
             `**[Demo Agent Mode · ${model}]**\n\n` +
-            `I received your message: "${lastUserMsg}".\n\n` +
+            (lastUserMsg ? `I received your message: "${lastUserMsg}".\n\n` : "") +
+            (attached.length
+              ? `I received ${attached.length} attachment(s): ${attached.map((a) => `\`${a.name}\``).join(", ")}. The demo agent does not read file contents; a live model does.\n\n`
+              : "") +
             (shouldSearchKB
               ? `I searched your Companion's **${knowledgeBase.length} knowledge base item(s)** using the \`search_knowledge_base\` AG-UI tool.\n\n`
               : "") +
@@ -339,9 +360,14 @@ export async function POST(req: NextRequest) {
             ? `\n\nYou have access to ${knowledgeBase.length} knowledge base item(s) (${knowledgeBase.map((k) => k.name).join(", ")}). Use the \`search_knowledge_base\` tool whenever the user asks about them.`
             : "";
 
+        const inputs = NEON_AI_GATEWAY_MODELS.find((m) => m.id === model)?.inputs ?? ["text", "image"];
+        const accepts = { image: inputs.includes("image"), pdf: inputs.includes("pdf") };
         const conversation: IncomingMessage[] = [
           { role: "system", content: `${systemPrompt}${kbSummary}`.trim() },
-          ...messages,
+          ...cleaned.map(({ attachments, ...m }) => ({
+            ...m,
+            content: toModelContent(m.content, attachments, accepts),
+          })),
         ];
 
         for (let step = 0; step < 3; step++) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, FileText } from "lucide-react";
 import type { ChatMessage, Companion } from "@/lib/types";
 import { NEON_AI_GATEWAY_MODELS } from "@/lib/models";
 import {
@@ -190,11 +190,37 @@ export function Thread({
           message.role === "user" ? (
             <Message key={message.id} from="user" animateIn>
               <MessageContent>
-                <MessageBubble variant="soft" className="max-w-[85%]">
-                  <MessageBubbleContent className="text-[15px] leading-6 whitespace-pre-wrap">
-                    {message.content}
-                  </MessageBubbleContent>
-                </MessageBubble>
+                {message.attachments?.length ? (
+                  <ul className="flex max-w-[85%] flex-wrap items-end justify-end gap-2">
+                    {message.attachments.map((a) =>
+                      a.kind === "image" ? (
+                        <li key={a.id}>
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={a.data}
+                            alt={a.name}
+                            className="max-h-56 max-w-full rounded-xl border border-border object-contain"
+                          />
+                        </li>
+                      ) : (
+                        <li
+                          key={a.id}
+                          className="flex min-h-11 max-w-full items-center gap-2 rounded-xl border border-border bg-card px-3 text-sm"
+                        >
+                          <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                          <span className="truncate">{a.name}</span>
+                        </li>
+                      )
+                    )}
+                  </ul>
+                ) : null}
+                {message.content ? (
+                  <MessageBubble variant="soft" className="max-w-[85%]">
+                    <MessageBubbleContent className="text-[15px] leading-6 whitespace-pre-wrap">
+                      {message.content}
+                    </MessageBubbleContent>
+                  </MessageBubble>
+                ) : null}
               </MessageContent>
             </Message>
           ) : (
