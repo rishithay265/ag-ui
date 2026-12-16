@@ -278,7 +278,7 @@ export function useWorkspace() {
         .map((m) => {
           const kept: Attachment[] = [];
           let note = "";
-          for (const a of m.attachments ?? []) {
+          for (const a of m.role === "user" ? (m.attachments ?? []) : []) {
             if (!isBinary(a) || a.data.length <= budget) {
               if (isBinary(a)) budget -= a.data.length;
               kept.push(a);
@@ -347,7 +347,15 @@ export function useWorkspace() {
             }
 
             setEvents((prev) => [
-              { id: uid("ev"), type: ev.type, timestamp: (ev.timestamp as number) || Date.now(), payload: ev },
+              {
+                id: uid("ev"),
+                type: ev.type,
+                timestamp: (ev.timestamp as number) || Date.now(),
+                payload:
+                  ev.name === "image"
+                    ? { ...ev, value: { ...(ev.value as Attachment), data: "(image data omitted)" } }
+                    : ev,
+              },
               ...prev.slice(0, 199),
             ]);
 
@@ -378,6 +386,9 @@ export function useWorkspace() {
               }));
             } else if (ev.type === "RUN_ERROR") {
               patchAssistant((m) => ({ ...m, content: `${m.content}\n\n> **Error:** ${String(ev.message)}` }));
+            } else if (ev.type === "CUSTOM" && ev.name === "image" && ev.value) {
+              const image = ev.value as Attachment;
+              patchAssistant((m) => ({ ...m, attachments: [...(m.attachments ?? []), image] }));
             } else if (ev.type === "CUSTOM" && ev.name === "suggestions" && Array.isArray(ev.value)) {
               const value = (ev.value as unknown[]).filter((x): x is string => typeof x === "string");
               patchAssistant((m) => ({ ...m, suggestions: value }));

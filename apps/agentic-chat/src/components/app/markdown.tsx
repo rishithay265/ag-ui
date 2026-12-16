@@ -91,11 +91,18 @@ function parse(source: string): Block[] {
   return blocks;
 }
 
-const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*[^*\s][^*\n]*\*)/g;
+const INLINE = /(!\[[^\]\n]*\]\((?:https:\/\/|data:image\/)[^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*[^*\s][^*\n]*\*)/g;
 
 function inline(text: string): ReactNode[] {
   return text.split(INLINE).map((part, index) => {
     if (!part) return null;
+    const image = part.match(/^!\[([^\]]*)\]\(((?:https:\/\/|data:image\/)[^\s)]+)\)$/);
+    if (image) {
+      return (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img key={index} src={image[2]} alt={image[1] || "Image from the agent"} className="my-2 max-w-full rounded-xl border border-border" />
+      );
+    }
     if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
       return <code key={index}>{part.slice(1, -1)}</code>;
     }

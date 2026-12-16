@@ -26,6 +26,56 @@ interface IncomingMessage {
   }>;
 }
 
+/** Image data in any of the shapes OpenAI-compatible gateways use for image-output models. */
+function imageUrlOf(part: unknown): string | null {
+  if (!part || typeof part !== "object") return null;
+  const p = part as Record<string, unknown>;
+  const nested = (p.image_url ?? p.image ?? p.inline_data ?? p.inlineData ?? p.source) as
+    | Record<string, unknown>
+    | string
+    | undefined;
+  const fromData = (o: Record<string, unknown>) => {
+    const data = o.data ?? o.b64_json;
+    const mime = o.mime_type ?? o.mimeType ?? o.media_type ?? "image/png";
+    return typeof data === "string" && data.length > 100 ? `data:${String(mime)};base64,${data}` : null;
+  };
+  if (typeof nested === "string") return /^(data:image\/|https:\/\/)/.test(nested) ? nested : null;
+  if (nested && typeof nested === "object") {
+    if (typeof nested.url === "string") return nested.url;
+    return fromData(nested);
+  }
+  if (typeof p.url === "string" && /^(data:image\/|https:\/\/)/.test(p.url)) return p.url;
+  return fromData(p);
+}
+
+const KNOWN_DELTA_KEYS = new Set(["role", "content", "images", "tool_calls", "refusal", "reasoning", "reasoning_content"]);
+const loggedKeys = new Set<string>();
+
+/** Text and images carried by one streamed delta (or a final message). */
+function readDelta(delta: Record<string, unknown>): { text: string; images: string[] } {
+  let text = "";
+  const images: string[] = [];
+  const content = delta.content;
+  if (typeof content === "string") text = content;
+  else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === "string") text += part;
+      else if (part && typeof part.text === "string") text += part.text;
+      else {
+        const url = imageUrlOf(part);
+        if (url) images.push(url);
+      }
+    }
+  }
+  if (Array.isArray(delta.images)) {
+    for (const part of delta.images) {
+      const url = typeof part === "string" ? imageUrlOf({ url: part }) : imageUrlOf(part);
+      if (url) images.push(url);
+    }
+  }
+  return { text, images };
+}
+
 const AGENT_TOOLS = [
   {
     type: "function",
@@ -246,6 +296,8 @@ export async function POST(req: NextRequest) {
       let replyText = "";
       const toolCalls: StoredToolCall[] = [];
       let suggestions: string[] = [];
+      /** Images the model produced in this run. */
+      const images: Attachment[] = [];
       let clientGone = false;
 
       const emit = (event: Record<string, unknown>) => {
@@ -282,12 +334,13 @@ export async function POST(req: NextRequest) {
       };
 
       const finish = async () => {
-        if (sql && session?.id && assistantMessageId && (replyText || toolCalls.length > 0)) {
+        if (sql && session?.id && assistantMessageId && (replyText || toolCalls.length > 0 || images.length > 0)) {
           try {
             await sql`
-              INSERT INTO chat_messages (id, session_id, user_id, role, content, model, tool_calls, suggestions)
+              INSERT INTO chat_messages (id, session_id, user_id, role, content, model, tool_calls, suggestions, attachments)
               VALUES (${assistantMessageId}, ${session.id}, ${userId}, 'assistant', ${replyText}, ${model},
-                      ${JSON.stringify(toolCalls)}::jsonb, ${JSON.stringify(suggestions)}::jsonb)
+                      ${JSON.stringify(toolCalls)}::jsonb, ${JSON.stringify(suggestions)}::jsonb,
+                      ${JSON.stringify(images)}::jsonb)
               ON CONFLICT (id) DO NOTHING`;
             await sql`UPDATE chat_sessions SET updated_at = now() WHERE id = ${session.id} AND user_id = ${userId}`;
           } catch (err) {
@@ -452,16 +505,38 @@ export async function POST(req: NextRequest) {
 
               try {
                 const parsed = JSON.parse(dataStr);
-                const delta = parsed.choices?.[0]?.delta;
+                const delta = parsed.choices?.[0]?.delta ?? parsed.choices?.[0]?.message;
                 if (!delta) continue;
 
-                if (delta.content) {
+                const part = readDelta(delta);
+                // Helps diagnose a gateway that sends output in a field this route does not read.
+                for (const key of Object.keys(delta)) {
+                  if (!KNOWN_DELTA_KEYS.has(key) && !loggedKeys.has(key)) {
+                    loggedKeys.add(key);
+                    console.warn(`[chat] unread field in model output: "${key}" (model ${model})`);
+                  }
+                }
+                if (part.text) {
                   if (!textStarted) {
                     emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
                     textStarted = true;
                   }
-                  fullText += delta.content;
-                  emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: delta.content });
+                  fullText += part.text;
+                  emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: part.text });
+                }
+                for (const url of part.images) {
+                  if (images.some((a) => a.data === url)) continue;
+                  const mime = url.match(/^data:([^;]+);/)?.[1] ?? "image/png";
+                  const image: Attachment = {
+                    id: `img_${Date.now()}_${images.length}`,
+                    name: `image-${images.length + 1}.${mime.split("/")[1] ?? "png"}`,
+                    mime,
+                    size: Math.round(url.length * 0.75),
+                    kind: "image",
+                    data: url,
+                  };
+                  images.push(image);
+                  emit({ type: "CUSTOM", name: "image", value: image });
                 }
 
                 if (delta.tool_calls) {
