@@ -83,6 +83,9 @@ export interface ResponsesHandlers {
   onImage: (dataUrl: string) => void;
   onToolStart: (id: string, name: string) => void;
   onToolArgs: (id: string, delta: string) => void;
+  /** The built-in image tool started or finished (shown as agent activity). */
+  onImageStart?: (id: string) => void;
+  onImageEnd?: (id: string, ok: boolean) => void;
 }
 
 export interface ResponsesResult {
@@ -99,6 +102,12 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array>, on: 
   // Keyed by the output item id; call_id is what a function_call_output must answer.
   const calls = new Map<string, { id: string; name: string; arguments: string; sawDelta: boolean }>();
   const seenImages = new Set<string>();
+  const imageCalls = new Set<string>();
+  const startImage = (id: string) => {
+    if (imageCalls.has(id)) return;
+    imageCalls.add(id);
+    on.onImageStart?.(id);
+  };
 
   const image = (b64: unknown, format: unknown) => {
     if (typeof b64 !== "string" || !b64) return;
@@ -122,6 +131,8 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array>, on: 
           const call = { id: item.call_id || item.id, name: item.name || "", arguments: "", sawDelta: false };
           calls.set(item.id ?? call.id, call);
           on.onToolStart(call.id, call.name);
+        } else if (item.type === "image_generation_call") {
+          startImage(item.id || "img_call");
         }
         break;
       }
@@ -148,7 +159,10 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array>, on: 
             on.onToolArgs(call.id, item.arguments);
           }
         } else if (item.type === "image_generation_call") {
+          const id = item.id || "img_call";
+          startImage(id);
           image(item.result, item.output_format);
+          on.onImageEnd?.(id, typeof item.result === "string" && item.result.length > 0);
         } else if (item.type === "message" && !text) {
           // A gateway that sends the whole message at the end instead of deltas.
           for (const c of item.content ?? []) {

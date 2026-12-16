@@ -203,12 +203,10 @@ function executeTool(
         results:
           matches.length > 0
             ? matches
-            : knowledgeBase
-                .slice(0, 2)
-                .map((k) => ({
-                  name: k.name,
-                  excerpt: k.content.slice(0, 800),
-                })),
+            : knowledgeBase.slice(0, 2).map((k) => ({
+                name: k.name,
+                excerpt: k.content.slice(0, 800),
+              })),
       });
     }
 
@@ -614,8 +612,10 @@ export async function POST(req: NextRequest) {
           images.push(image);
           emit({ type: "CUSTOM", name: "image", value: image });
         };
-        // Image models get the built-in image tool on the Responses API; dropped if refused.
-        let responsesTools = true;
+        // On the Responses API every model is offered the gateway's built-in image tool next
+        // to the agent's own tools. 2: both, 1: agent tools only, 0: none (each step down
+        // taken only when the gateway refuses the tools).
+        let responsesToolLevel = 2;
 
         for (let step = 0; step < 3; step++) {
           const msgId = `msg_${Date.now()}_${step}`;
@@ -641,12 +641,19 @@ export async function POST(req: NextRequest) {
 
           if (RESPONSES_ONLY.has(model)) {
             // Models served only on OpenAI's Responses API (the Codex family, for one).
-            const { instructions, input } = toResponsesInput(conversation);
-            const tools = !responsesTools
-              ? undefined
-              : makesImages
-                ? [{ type: "image_generation" }]
-                : toResponsesTools(AGENT_TOOLS);
+            const { instructions: baseInstructions, input } =
+              toResponsesInput(conversation);
+            const imageTool = responsesToolLevel === 2;
+            const toolList = [
+              ...(imageTool ? [{ type: "image_generation" }] : []),
+              ...(responsesToolLevel >= 1 && !makesImages
+                ? toResponsesTools(AGENT_TOOLS)
+                : []),
+            ];
+            const tools = toolList.length ? toolList : undefined;
+            const instructions = imageTool
+              ? `${baseInstructions}\n\nYou can create and edit images with the image_generation tool. When the user asks for a picture, or to change an attached image, use it instead of saying you cannot.`.trim()
+              : baseInstructions;
             const res = await fetch(responsesUrl, {
               method: "POST",
               headers: {
@@ -663,8 +670,9 @@ export async function POST(req: NextRequest) {
             });
             if (!res.ok) {
               const errText = await res.text();
-              if (res.status === 400 && tools && /tool/i.test(errText)) {
-                responsesTools = false;
+              if (res.status === 400 && tools && /tool|image/i.test(errText)) {
+                // Drop the image tool first, then the agent's tools.
+                responsesToolLevel = imageTool && !makesImages ? 1 : 0;
                 step--;
                 continue;
               }
@@ -686,6 +694,21 @@ export async function POST(req: NextRequest) {
                 }),
               onToolArgs: (id, delta) =>
                 emit({ type: "TOOL_CALL_ARGS", toolCallId: id, delta }),
+              onImageStart: (id) =>
+                emit({
+                  type: "TOOL_CALL_START",
+                  toolCallId: id,
+                  toolCallName: "generate_image",
+                  parentMessageId: msgId,
+                }),
+              onImageEnd: (id, ok) => {
+                emit({ type: "TOOL_CALL_END", toolCallId: id });
+                emit({
+                  type: "TOOL_CALL_RESULT",
+                  toolCallId: id,
+                  content: ok ? "Image created" : "No image came back",
+                });
+              },
             });
             toolCalls = result.toolCalls;
           } else {
