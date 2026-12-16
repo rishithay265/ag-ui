@@ -232,7 +232,9 @@ export async function POST(req: NextRequest) {
   const envBaseUrl = process.env.NEON_AI_GATEWAY_BASE_URL?.trim() || "";
   const ownKey = clientApiKey?.trim() || "";
   const apiKey = ownKey || process.env.NEON_AI_GATEWAY_API_KEY || "";
-  const baseUrl = ((ownKey && clientBaseUrl?.trim()) || envBaseUrl).replace(/\/+$/, "");
+  // Neon gives the gateway address without a path; the OpenAI-style routes live under /v1.
+  const rawBaseUrl = ((ownKey && clientBaseUrl?.trim()) || envBaseUrl).replace(/\/+$/, "");
+  const baseUrl = rawBaseUrl && !/\/v\d+$/.test(rawBaseUrl) ? `${rawBaseUrl}/v1` : rawBaseUrl;
 
   const runId = `run_${Date.now()}`;
   const threadId = session?.id ?? `thread_${Date.now()}`;
