@@ -227,8 +227,12 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const apiKey = clientApiKey?.trim() || process.env.NEON_AI_GATEWAY_API_KEY || "";
-  const baseUrl = (clientBaseUrl?.trim() || process.env.NEON_AI_GATEWAY_BASE_URL || "https://ai-gateway.neon.tech/v1").replace(/\/+$/, "");
+  // A key typed in the browser may choose its own gateway address. The server's
+  // own key is only ever sent to the server's own address.
+  const envBaseUrl = process.env.NEON_AI_GATEWAY_BASE_URL?.trim() || "";
+  const ownKey = clientApiKey?.trim() || "";
+  const apiKey = ownKey || process.env.NEON_AI_GATEWAY_API_KEY || "";
+  const baseUrl = ((ownKey && clientBaseUrl?.trim()) || envBaseUrl).replace(/\/+$/, "");
 
   const runId = `run_${Date.now()}`;
   const threadId = session?.id ?? `thread_${Date.now()}`;
@@ -371,6 +375,16 @@ export async function POST(req: NextRequest) {
               : ["Show me a tool call", "Which AG-UI events did this run emit?", "Compare Neon AI Gateway models"],
           });
           emit({ type: "RUN_FINISHED", threadId, runId });
+          await finish();
+          return;
+        }
+
+        if (!/^https?:\/\//.test(baseUrl)) {
+          emit({
+            type: "RUN_ERROR",
+            message:
+              "No gateway address is set. Set NEON_AI_GATEWAY_BASE_URL on the server, or enter a base URL with your API key in gateway settings.",
+          });
           await finish();
           return;
         }
@@ -571,7 +585,12 @@ export async function POST(req: NextRequest) {
       } catch (err) {
         emit({
           type: "RUN_ERROR",
-          message: err instanceof Error ? err.message : "Unknown error",
+          message:
+            err instanceof Error && err.message === "fetch failed"
+              ? `The gateway at ${new URL(baseUrl).host} could not be reached. Check the gateway base URL.`
+              : err instanceof Error
+                ? err.message
+                : "Unknown error",
         });
         await finish();
       }

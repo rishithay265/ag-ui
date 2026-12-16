@@ -21,7 +21,7 @@ export type WorkspaceSession = ChatSession & { loaded: boolean; stored: boolean 
 const SETTINGS_KEY = "agui_chat_settings_v1";
 const DEFAULT_SETTINGS: GatewaySettings = {
   apiKey: "",
-  baseUrl: "https://ai-gateway.neon.tech/v1",
+  baseUrl: "",
   demoMode: true,
 };
 
@@ -90,7 +90,12 @@ export function useWorkspace() {
   useEffect(() => {
     try {
       const saved = localStorage.getItem(SETTINGS_KEY);
-      if (saved) setSettingsState({ ...DEFAULT_SETTINGS, ...JSON.parse(saved) });
+      if (saved) {
+        const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(saved) };
+        // Earlier versions saved a placeholder address that does not exist.
+        if (parsed.baseUrl === "https://ai-gateway.neon.tech/v1") parsed.baseUrl = "";
+        setSettingsState(parsed);
+      }
     } catch {
       // Storage blocked: the defaults stand.
     }

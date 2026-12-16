@@ -152,7 +152,7 @@ export function SettingsDialog({
           <Input
             label="Base URL"
             type="url"
-            placeholder="https://ai-gateway.neon.tech/v1"
+            placeholder="Leave empty to use the server gateway"
             value={draft.baseUrl}
             onChange={(baseUrl) => setDraft({ ...draft, baseUrl })}
           />
