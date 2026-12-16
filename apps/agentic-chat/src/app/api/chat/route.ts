@@ -9,6 +9,12 @@ import {
 } from "@/lib/attachments";
 import { resolveGateway } from "@/lib/gateway";
 import {
+  CHAT_ONLY,
+  HOSTED_TOOLS,
+  type HostedTool,
+  hostedToolSpec,
+  isOpenAIChatModel,
+  refusedHostedTool,
   RESPONSES_ONLY,
   needsResponsesApi,
   readResponsesStream,
@@ -612,10 +618,17 @@ export async function POST(req: NextRequest) {
           images.push(image);
           emit({ type: "CUSTOM", name: "image", value: image });
         };
-        // On the Responses API every model is offered the gateway's built-in image tool next
-        // to the agent's own tools. 2: both, 1: agent tools only, 0: none (each step down
-        // taken only when the gateway refuses the tools).
-        let responsesToolLevel = 2;
+        // GPT models go to the Responses API, where the gateway's own tools live (web search,
+        // image generation, code interpreter). Any of those the gateway refuses is dropped and
+        // the request asked again; the agent's own function tools stay unless refused too.
+        const hostedTools: HostedTool[] = [...HOSTED_TOOLS];
+        let functionTools = !makesImages;
+        let useResponses =
+          Boolean(responsesUrl) &&
+          (RESPONSES_ONLY.has(model) ||
+            (isOpenAIChatModel(model) && !CHAT_ONLY.has(model)));
+        let retries = 0;
+        let sources: Array<{ url: string; title: string }> = [];
 
         for (let step = 0; step < 3; step++) {
           const msgId = `msg_${Date.now()}_${step}`;
@@ -639,20 +652,24 @@ export async function POST(req: NextRequest) {
             arguments: string;
           }> = [];
 
-          if (RESPONSES_ONLY.has(model)) {
-            // Models served only on OpenAI's Responses API (the Codex family, for one).
+          if (useResponses) {
             const { instructions: baseInstructions, input } =
               toResponsesInput(conversation);
-            const imageTool = responsesToolLevel === 2;
             const toolList = [
-              ...(imageTool ? [{ type: "image_generation" }] : []),
-              ...(responsesToolLevel >= 1 && !makesImages
-                ? toResponsesTools(AGENT_TOOLS)
-                : []),
+              ...hostedTools.map(hostedToolSpec),
+              ...(functionTools ? toResponsesTools(AGENT_TOOLS) : []),
             ];
             const tools = toolList.length ? toolList : undefined;
-            const instructions = imageTool
-              ? `${baseInstructions}\n\nYou can create and edit images with the image_generation tool. When the user asks for a picture, or to change an attached image, use it instead of saying you cannot.`.trim()
+            const abilities = [
+              hostedTools.includes("web_search") &&
+                "search the web with web_search for anything current or that you are unsure of, and cite the pages",
+              hostedTools.includes("image_generation") &&
+                "create and edit images with image_generation (use it when asked for a picture or to change an attached image)",
+              hostedTools.includes("code_interpreter") &&
+                "run Python with code_interpreter for calculations, data and charts",
+            ].filter(Boolean);
+            const instructions = abilities.length
+              ? `${baseInstructions}\n\nYou can ${abilities.join("; ")}. Use these tools instead of saying you cannot.`.trim()
               : baseInstructions;
             const res = await fetch(responsesUrl, {
               method: "POST",
@@ -670,9 +687,27 @@ export async function POST(req: NextRequest) {
             });
             if (!res.ok) {
               const errText = await res.text();
-              if (res.status === 400 && tools && /tool|image/i.test(errText)) {
-                // Drop the image tool first, then the agent's tools.
-                responsesToolLevel = imageTool && !makesImages ? 1 : 0;
+              const refused =
+                tools && res.status === 400
+                  ? refusedHostedTool(errText, hostedTools)
+                  : null;
+              if (refused && retries++ < 6) {
+                if (refused !== "unknown")
+                  hostedTools.splice(hostedTools.indexOf(refused), 1);
+                else if (hostedTools.length) hostedTools.length = 0;
+                else functionTools = false;
+                step--;
+                continue;
+              }
+              if (
+                !RESPONSES_ONLY.has(model) &&
+                (res.status === 404 || res.status === 400) &&
+                retries++ < 6
+              ) {
+                // This model was sent here by default but the gateway does not serve it on
+                // the Responses API: use chat completions for it from now on.
+                CHAT_ONLY.add(model);
+                useResponses = false;
                 step--;
                 continue;
               }
@@ -682,34 +717,29 @@ export async function POST(req: NextRequest) {
             }
             if (!res.body)
               throw new Error("No response stream from Neon AI Gateway");
+            const toolStart = (id: string, name: string) =>
+              emit({
+                type: "TOOL_CALL_START",
+                toolCallId: id,
+                toolCallName: name,
+                parentMessageId: msgId,
+              });
             const result = await readResponsesStream(res.body, {
               onText: writeText,
               onImage: addImage,
-              onToolStart: (id, name) =>
-                emit({
-                  type: "TOOL_CALL_START",
-                  toolCallId: id,
-                  toolCallName: name,
-                  parentMessageId: msgId,
-                }),
+              onToolStart: toolStart,
               onToolArgs: (id, delta) =>
                 emit({ type: "TOOL_CALL_ARGS", toolCallId: id, delta }),
-              onImageStart: (id) =>
-                emit({
-                  type: "TOOL_CALL_START",
-                  toolCallId: id,
-                  toolCallName: "generate_image",
-                  parentMessageId: msgId,
-                }),
-              onImageEnd: (id, ok) => {
+              onHostedStart: toolStart,
+              onHostedArgs: (id, delta) =>
+                emit({ type: "TOOL_CALL_ARGS", toolCallId: id, delta }),
+              onHostedEnd: (id, content) => {
                 emit({ type: "TOOL_CALL_END", toolCallId: id });
-                emit({
-                  type: "TOOL_CALL_RESULT",
-                  toolCallId: id,
-                  content: ok ? "Image created" : "No image came back",
-                });
+                emit({ type: "TOOL_CALL_RESULT", toolCallId: id, content });
               },
             });
+            for (const src of result.sources)
+              if (!sources.some((x) => x.url === src.url)) sources.push(src);
             toolCalls = result.toolCalls;
           } else {
             const response = await fetch(`${baseUrl}/chat/completions`, {
@@ -732,6 +762,7 @@ export async function POST(req: NextRequest) {
               if (needsResponsesApi(response.status, errText) && responsesUrl) {
                 // This model lives on the Responses API only: remember that and ask there.
                 RESPONSES_ONLY.add(model);
+                useResponses = true;
                 step--;
                 continue;
               }
@@ -870,10 +901,29 @@ export async function POST(req: NextRequest) {
           }
         }
 
+        // Pages the web search used, listed under the reply.
+        const unlisted = sources
+          .filter((src) => !replyText.includes(src.url))
+          .slice(0, 8);
+        if (unlisted.length && !clientGone) {
+          const id = `msg_${Date.now()}_sources`;
+          emit({
+            type: "TEXT_MESSAGE_START",
+            messageId: id,
+            role: "assistant",
+          });
+          emit({
+            type: "TEXT_MESSAGE_CONTENT",
+            messageId: id,
+            delta: `\n\n**Sources**\n${unlisted.map((src, i) => `${i + 1}. [${src.title.replace(/[[\]]/g, "")}](${src.url})`).join("\n")}`,
+          });
+          emit({ type: "TEXT_MESSAGE_END", messageId: id });
+        }
+
         // Ask the model what the user is likely to want next. A failure here never fails the run.
         if (replyText.trim() && !clientGone) {
           try {
-            const onResponses = RESPONSES_ONLY.has(model);
+            const onResponses = useResponses;
             const res = await fetch(
               onResponses ? responsesUrl : `${baseUrl}/chat/completions`,
               {
