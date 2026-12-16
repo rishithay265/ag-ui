@@ -8,5 +8,8 @@ export function resolveGateway(clientKey?: string | null, clientBase?: string | 
   const raw = ((ownKey && clientBase?.trim()) || process.env.NEON_AI_GATEWAY_BASE_URL?.trim() || "").replace(/\/+$/, "");
   // Neon gives the gateway address without a path; the OpenAI-style routes live under /v1.
   const baseUrl = raw && !/\/v\d+$/.test(raw) ? `${raw}/v1` : raw;
-  return { apiKey, baseUrl };
+  // Models served only on OpenAI's Responses API: Neon puts it under /openai/v1/responses,
+  // while an address given with its own /v1 path (OpenAI itself) has it at /v1/responses.
+  const responsesUrl = !raw ? "" : /\/v\d+$/.test(raw) ? `${raw}/responses` : `${raw}/openai/v1/responses`;
+  return { apiKey, baseUrl, responsesUrl };
 }

@@ -1,9 +1,26 @@
 import { NextRequest } from "next/server";
 import { getUserId } from "@/lib/auth/server";
 import { db, DatabaseNotConfiguredError } from "@/lib/db";
-import { MAX_BINARY_CHARS, isBinary, sanitizeAttachments, toModelContent } from "@/lib/attachments";
+import {
+  MAX_BINARY_CHARS,
+  isBinary,
+  sanitizeAttachments,
+  toModelContent,
+} from "@/lib/attachments";
 import { resolveGateway } from "@/lib/gateway";
-import { BUILT_IN_CATALOG, isImageModel, prettyName } from "@/lib/model-catalog";
+import {
+  RESPONSES_ONLY,
+  needsResponsesApi,
+  readResponsesStream,
+  responsesOutputText,
+  toResponsesInput,
+  toResponsesTools,
+} from "@/lib/responses-api";
+import {
+  BUILT_IN_CATALOG,
+  isImageModel,
+  prettyName,
+} from "@/lib/model-catalog";
 import type { Attachment } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -31,29 +48,45 @@ interface IncomingMessage {
 function imageUrlOf(part: unknown): string | null {
   if (!part || typeof part !== "object") return null;
   const p = part as Record<string, unknown>;
-  const nested = (p.image_url ?? p.image ?? p.inline_data ?? p.inlineData ?? p.source) as
-    | Record<string, unknown>
-    | string
-    | undefined;
+  const nested = (p.image_url ??
+    p.image ??
+    p.inline_data ??
+    p.inlineData ??
+    p.source) as Record<string, unknown> | string | undefined;
   const fromData = (o: Record<string, unknown>) => {
     const data = o.data ?? o.b64_json;
     const mime = o.mime_type ?? o.mimeType ?? o.media_type ?? "image/png";
-    return typeof data === "string" && data.length > 100 ? `data:${String(mime)};base64,${data}` : null;
+    return typeof data === "string" && data.length > 100
+      ? `data:${String(mime)};base64,${data}`
+      : null;
   };
-  if (typeof nested === "string") return /^(data:image\/|https:\/\/)/.test(nested) ? nested : null;
+  if (typeof nested === "string")
+    return /^(data:image\/|https:\/\/)/.test(nested) ? nested : null;
   if (nested && typeof nested === "object") {
     if (typeof nested.url === "string") return nested.url;
     return fromData(nested);
   }
-  if (typeof p.url === "string" && /^(data:image\/|https:\/\/)/.test(p.url)) return p.url;
+  if (typeof p.url === "string" && /^(data:image\/|https:\/\/)/.test(p.url))
+    return p.url;
   return fromData(p);
 }
 
-const KNOWN_DELTA_KEYS = new Set(["role", "content", "images", "tool_calls", "refusal", "reasoning", "reasoning_content"]);
+const KNOWN_DELTA_KEYS = new Set([
+  "role",
+  "content",
+  "images",
+  "tool_calls",
+  "refusal",
+  "reasoning",
+  "reasoning_content",
+]);
 const loggedKeys = new Set<string>();
 
 /** Text and images carried by one streamed delta (or a final message). */
-function readDelta(delta: Record<string, unknown>): { text: string; images: string[] } {
+function readDelta(delta: Record<string, unknown>): {
+  text: string;
+  images: string[];
+} {
   let text = "";
   const images: string[] = [];
   const content = delta.content;
@@ -70,7 +103,8 @@ function readDelta(delta: Record<string, unknown>): { text: string; images: stri
   }
   if (Array.isArray(delta.images)) {
     for (const part of delta.images) {
-      const url = typeof part === "string" ? imageUrlOf({ url: part }) : imageUrlOf(part);
+      const url =
+        typeof part === "string" ? imageUrlOf({ url: part }) : imageUrlOf(part);
       if (url) images.push(url);
     }
   }
@@ -89,7 +123,8 @@ const AGENT_TOOLS = [
         properties: {
           query: {
             type: "string",
-            description: "The search query or keywords to look up in the knowledge base.",
+            description:
+              "The search query or keywords to look up in the knowledge base.",
           },
         },
         required: ["query"],
@@ -100,13 +135,15 @@ const AGENT_TOOLS = [
     type: "function",
     function: {
       name: "calculate",
-      description: "Evaluate a mathematical expression accurately (e.g., '(15850 - 12400) / 12400 * 100').",
+      description:
+        "Evaluate a mathematical expression accurately (e.g., '(15850 - 12400) / 12400 * 100').",
       parameters: {
         type: "object",
         properties: {
           expression: {
             type: "string",
-            description: "A valid arithmetic expression using numbers and +, -, *, /, (, ), %.",
+            description:
+              "A valid arithmetic expression using numbers and +, -, *, /, (, ), %.",
           },
         },
         required: ["expression"],
@@ -126,7 +163,11 @@ const AGENT_TOOLS = [
   },
 ];
 
-function executeTool(name: string, argsJson: string, knowledgeBase: KnowledgeItem[]): string {
+function executeTool(
+  name: string,
+  argsJson: string,
+  knowledgeBase: KnowledgeItem[],
+): string {
   try {
     const args = argsJson ? JSON.parse(argsJson) : {};
     if (name === "search_knowledge_base") {
@@ -134,14 +175,18 @@ function executeTool(name: string, argsJson: string, knowledgeBase: KnowledgeIte
       if (!knowledgeBase || knowledgeBase.length === 0) {
         return JSON.stringify({
           found: false,
-          message: "No knowledge base items or datasets are attached to this Companion.",
+          message:
+            "No knowledge base items or datasets are attached to this Companion.",
         });
       }
       const terms = query.split(/\s+/).filter(Boolean);
       const matches = knowledgeBase
         .map((item) => {
           const text = `${item.name}\n${item.content}`.toLowerCase();
-          const score = terms.reduce((acc, t) => acc + (text.includes(t) ? 1 : 0), 0);
+          const score = terms.reduce(
+            (acc, t) => acc + (text.includes(t) ? 1 : 0),
+            0,
+          );
           return { item, score };
         })
         .filter((m) => m.score > 0 || terms.length === 0)
@@ -155,7 +200,15 @@ function executeTool(name: string, argsJson: string, knowledgeBase: KnowledgeIte
 
       return JSON.stringify({
         found: matches.length > 0,
-        results: matches.length > 0 ? matches : knowledgeBase.slice(0, 2).map((k) => ({ name: k.name, excerpt: k.content.slice(0, 800) })),
+        results:
+          matches.length > 0
+            ? matches
+            : knowledgeBase
+                .slice(0, 2)
+                .map((k) => ({
+                  name: k.name,
+                  excerpt: k.content.slice(0, 800),
+                })),
       });
     }
 
@@ -174,7 +227,9 @@ function executeTool(name: string, argsJson: string, knowledgeBase: KnowledgeIte
 
     return JSON.stringify({ error: `Unknown tool: ${name}` });
   } catch (err) {
-    return JSON.stringify({ error: err instanceof Error ? err.message : "Tool execution failed" });
+    return JSON.stringify({
+      error: err instanceof Error ? err.message : "Tool execution failed",
+    });
   }
 }
 
@@ -228,12 +283,18 @@ export async function POST(req: NextRequest) {
   let binaryChars = 0;
   const cleaned = messages.map((m) => {
     const text = typeof m.content === "string" ? m.content : "";
-    const attachments = m.role === "user" ? sanitizeAttachments(m.attachments) : [];
-    binaryChars += attachments.filter(isBinary).reduce((sum, a) => sum + a.data.length, 0);
+    const attachments =
+      m.role === "user" ? sanitizeAttachments(m.attachments) : [];
+    binaryChars += attachments
+      .filter(isBinary)
+      .reduce((sum, a) => sum + a.data.length, 0);
     return { ...m, content: text, attachments };
   });
   if (binaryChars > MAX_BINARY_CHARS) {
-    return Response.json({ error: "The attached files are too large to send together." }, { status: 413 });
+    return Response.json(
+      { error: "The attached files are too large to send together." },
+      { status: 413 },
+    );
   }
   const lastUserMessage = [...cleaned].reverse().find((m) => m.role === "user");
 
@@ -253,7 +314,10 @@ export async function POST(req: NextRequest) {
         WHERE chat_sessions.user_id = ${userId}
         RETURNING id`;
       if (owned.length === 0) {
-        return Response.json({ error: "That chat belongs to another account." }, { status: 403 });
+        return Response.json(
+          { error: "That chat belongs to another account." },
+          { status: 403 },
+        );
       }
       if (replaceFromMessageId) {
         await sql`
@@ -278,7 +342,10 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const { apiKey, baseUrl } = resolveGateway(clientApiKey, clientBaseUrl);
+  const { apiKey, baseUrl, responsesUrl } = resolveGateway(
+    clientApiKey,
+    clientBaseUrl,
+  );
 
   const runId = `run_${Date.now()}`;
   const threadId = session?.id ?? `thread_${Date.now()}`;
@@ -295,7 +362,10 @@ export async function POST(req: NextRequest) {
       let clientGone = false;
 
       const emit = (event: Record<string, unknown>) => {
-        if (event.type === "TEXT_MESSAGE_CONTENT" && typeof event.delta === "string") {
+        if (
+          event.type === "TEXT_MESSAGE_CONTENT" &&
+          typeof event.delta === "string"
+        ) {
           replyText += event.delta;
         } else if (event.type === "TOOL_CALL_START") {
           toolCalls.push({
@@ -313,7 +383,11 @@ export async function POST(req: NextRequest) {
             tc.result = String(event.content ?? "");
             tc.status = "completed";
           }
-        } else if (event.type === "CUSTOM" && event.name === "suggestions" && Array.isArray(event.value)) {
+        } else if (
+          event.type === "CUSTOM" &&
+          event.name === "suggestions" &&
+          Array.isArray(event.value)
+        ) {
           suggestions = event.value as string[];
         } else if (event.type === "RUN_ERROR") {
           replyText += `\n\n> **Error:** ${String(event.message ?? "Unknown error")}`;
@@ -328,7 +402,12 @@ export async function POST(req: NextRequest) {
       };
 
       const finish = async () => {
-        if (sql && session?.id && assistantMessageId && (replyText || toolCalls.length > 0 || images.length > 0)) {
+        if (
+          sql &&
+          session?.id &&
+          assistantMessageId &&
+          (replyText || toolCalls.length > 0 || images.length > 0)
+        ) {
           try {
             await sql`
               INSERT INTO chat_messages (id, session_id, user_id, role, content, model, tool_calls, suggestions, attachments)
@@ -352,7 +431,12 @@ export async function POST(req: NextRequest) {
 
       try {
         emit({ type: "RUN_STARTED", threadId, runId, model });
-        if (storageNotice) emit({ type: "CUSTOM", name: "storage_notice", value: storageNotice });
+        if (storageNotice)
+          emit({
+            type: "CUSTOM",
+            name: "storage_notice",
+            value: storageNotice,
+          });
 
         // If Demo Mode is enabled or no API key is configured
         if (demoMode || !apiKey) {
@@ -361,12 +445,20 @@ export async function POST(req: NextRequest) {
           const msgId = `msg_${Date.now()}`;
 
           if (!demoMode && !apiKey) {
-            emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
+            emit({
+              type: "TEXT_MESSAGE_START",
+              messageId: msgId,
+              role: "assistant",
+            });
             const notice =
               `### Neon AI Gateway API Key Required\n\n` +
               `To converse with **${model}** via Neon AI Gateway, add your API key in **Settings** (bottom-left) or set \`NEON_AI_GATEWAY_API_KEY\` in \`.env.local\`.\n\n` +
               `> **Tip:** You can also enable **Demo Agent Mode** in Settings to test AG-UI streaming, tool calls, and Companion knowledge bases immediately.`;
-            emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: notice });
+            emit({
+              type: "TEXT_MESSAGE_CONTENT",
+              messageId: msgId,
+              delta: notice,
+            });
             emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
             emit({ type: "RUN_FINISHED", threadId, runId });
             await finish();
@@ -375,32 +467,65 @@ export async function POST(req: NextRequest) {
 
           // Demo Mode: simulate a realistic AG-UI agentic run with tool calls
           const shouldSearchKB = knowledgeBase.length > 0;
-          const shouldCalc = /\d+\s*[\+\-\*\/]\s*\d+|calculate|growth|percent/i.test(lastUserMsg);
+          const shouldCalc =
+            /\d+\s*[\+\-\*\/]\s*\d+|calculate|growth|percent/i.test(
+              lastUserMsg,
+            );
 
           if (shouldSearchKB) {
             const tcId = `tc_${Date.now()}_kb`;
             const args = JSON.stringify({ query: lastUserMsg.slice(0, 60) });
-            emit({ type: "TOOL_CALL_START", toolCallId: tcId, toolCallName: "search_knowledge_base", parentMessageId: msgId });
+            emit({
+              type: "TOOL_CALL_START",
+              toolCallId: tcId,
+              toolCallName: "search_knowledge_base",
+              parentMessageId: msgId,
+            });
             emit({ type: "TOOL_CALL_ARGS", toolCallId: tcId, delta: args });
             emit({ type: "TOOL_CALL_END", toolCallId: tcId });
-            const result = executeTool("search_knowledge_base", args, knowledgeBase);
-            emit({ type: "TOOL_CALL_RESULT", toolCallId: tcId, content: result });
+            const result = executeTool(
+              "search_knowledge_base",
+              args,
+              knowledgeBase,
+            );
+            emit({
+              type: "TOOL_CALL_RESULT",
+              toolCallId: tcId,
+              content: result,
+            });
           }
 
           if (shouldCalc) {
             const tcId = `tc_${Date.now()}_calc`;
-            const args = JSON.stringify({ expression: "(15850 - 12400) / 12400 * 100" });
-            emit({ type: "TOOL_CALL_START", toolCallId: tcId, toolCallName: "calculate", parentMessageId: msgId });
+            const args = JSON.stringify({
+              expression: "(15850 - 12400) / 12400 * 100",
+            });
+            emit({
+              type: "TOOL_CALL_START",
+              toolCallId: tcId,
+              toolCallName: "calculate",
+              parentMessageId: msgId,
+            });
             emit({ type: "TOOL_CALL_ARGS", toolCallId: tcId, delta: args });
             emit({ type: "TOOL_CALL_END", toolCallId: tcId });
             const result = executeTool("calculate", args, knowledgeBase);
-            emit({ type: "TOOL_CALL_RESULT", toolCallId: tcId, content: result });
+            emit({
+              type: "TOOL_CALL_RESULT",
+              toolCallId: tcId,
+              content: result,
+            });
           }
 
-          emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
+          emit({
+            type: "TEXT_MESSAGE_START",
+            messageId: msgId,
+            role: "assistant",
+          });
           const demoReply =
             `**[Demo Agent Mode · ${model}]**\n\n` +
-            (lastUserMsg ? `I received your message: "${lastUserMsg}".\n\n` : "") +
+            (lastUserMsg
+              ? `I received your message: "${lastUserMsg}".\n\n`
+              : "") +
             (attached.length
               ? `I received ${attached.length} attachment(s): ${attached.map((a) => `\`${a.name}\``).join(", ")}. The demo agent does not read file contents; a live model does.\n\n`
               : "") +
@@ -412,7 +537,11 @@ export async function POST(req: NextRequest) {
 
           const words = demoReply.split(/(\s+)/);
           for (const word of words) {
-            emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: word });
+            emit({
+              type: "TEXT_MESSAGE_CONTENT",
+              messageId: msgId,
+              delta: word,
+            });
             await new Promise((r) => setTimeout(r, 15));
           }
           emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
@@ -420,8 +549,16 @@ export async function POST(req: NextRequest) {
             type: "CUSTOM",
             name: "suggestions",
             value: shouldCalc
-              ? ["Show the calculation step by step", "What would 10% growth look like?", "Explain how AG-UI streams tool calls"]
-              : ["Show me a tool call", "Which AG-UI events did this run emit?", "Compare Neon AI Gateway models"],
+              ? [
+                  "Show the calculation step by step",
+                  "What would 10% growth look like?",
+                  "Explain how AG-UI streams tool calls",
+                ]
+              : [
+                  "Show me a tool call",
+                  "Which AG-UI events did this run emit?",
+                  "Compare Neon AI Gateway models",
+                ],
           });
           emit({ type: "RUN_FINISHED", threadId, runId });
           await finish();
@@ -446,10 +583,15 @@ export async function POST(req: NextRequest) {
 
         const known = BUILT_IN_CATALOG.find((m) => m.id === model);
         const inputs = known?.inputs ?? ["text", "image", "pdf"];
-        const makesImages = isImageModel(known ?? { id: model, name: prettyName(model), outputs: [] });
+        const makesImages = isImageModel(
+          known ?? { id: model, name: prettyName(model), outputs: [] },
+        );
         // Image models often reject tools, and some gateways need image output asked for.
         let askForImages = makesImages;
-        const accepts = { image: inputs.includes("image"), pdf: inputs.includes("pdf") };
+        const accepts = {
+          image: inputs.includes("image"),
+          pdf: inputs.includes("pdf"),
+        };
         const conversation: IncomingMessage[] = [
           { role: "system", content: `${systemPrompt}${kbSummary}`.trim() },
           ...cleaned.map(({ attachments, ...m }) => ({
@@ -458,103 +600,192 @@ export async function POST(req: NextRequest) {
           })),
         ];
 
+        const addImage = (url: string) => {
+          if (images.some((a) => a.data === url)) return;
+          const mime = url.match(/^data:([^;]+);/)?.[1] ?? "image/png";
+          const image: Attachment = {
+            id: `img_${Date.now()}_${images.length}`,
+            name: `image-${images.length + 1}.${mime.split("/")[1] ?? "png"}`,
+            mime,
+            size: Math.round(url.length * 0.75),
+            kind: "image",
+            data: url,
+          };
+          images.push(image);
+          emit({ type: "CUSTOM", name: "image", value: image });
+        };
+        // Image models get the built-in image tool on the Responses API; dropped if refused.
+        let responsesTools = true;
+
         for (let step = 0; step < 3; step++) {
-          const response = await fetch(`${baseUrl}/chat/completions`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${apiKey}`,
-            },
-            body: JSON.stringify({
-              model,
-              messages: conversation,
-              ...(makesImages ? {} : { tools: AGENT_TOOLS }),
-              ...(askForImages ? { modalities: ["image", "text"] } : {}),
-              stream: true,
-            }),
-          });
-
-          if (!response.ok && response.status === 400 && askForImages) {
-            // This gateway does not take the modalities field: ask again without it.
-            askForImages = false;
-            step--;
-            continue;
-          }
-
-          if (!response.ok) {
-            const errText = await response.text();
-            throw new Error(`Neon AI Gateway error (${response.status}): ${errText}`);
-          }
-
-          const reader = response.body?.getReader();
-          if (!reader) throw new Error("No response stream from Neon AI Gateway");
-
-          const decoder = new TextDecoder();
-          let buffer = "";
           const msgId = `msg_${Date.now()}_${step}`;
           let textStarted = false;
           let fullText = "";
-          const toolCallsMap: Record<number, { id: string; name: string; arguments: string }> = {};
+          const writeText = (delta: string) => {
+            if (!textStarted) {
+              emit({
+                type: "TEXT_MESSAGE_START",
+                messageId: msgId,
+                role: "assistant",
+              });
+              textStarted = true;
+            }
+            fullText += delta;
+            emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta });
+          };
+          let toolCalls: Array<{
+            id: string;
+            name: string;
+            arguments: string;
+          }> = [];
 
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
-            buffer = lines.pop() || "";
+          if (RESPONSES_ONLY.has(model)) {
+            // Models served only on OpenAI's Responses API (the Codex family, for one).
+            const { instructions, input } = toResponsesInput(conversation);
+            const tools = !responsesTools
+              ? undefined
+              : makesImages
+                ? [{ type: "image_generation" }]
+                : toResponsesTools(AGENT_TOOLS);
+            const res = await fetch(responsesUrl, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify({
+                model,
+                ...(instructions ? { instructions } : {}),
+                input,
+                ...(tools ? { tools } : {}),
+                stream: true,
+              }),
+            });
+            if (!res.ok) {
+              const errText = await res.text();
+              if (res.status === 400 && tools && /tool/i.test(errText)) {
+                responsesTools = false;
+                step--;
+                continue;
+              }
+              throw new Error(
+                `Neon AI Gateway error (${res.status}): ${errText}`,
+              );
+            }
+            if (!res.body)
+              throw new Error("No response stream from Neon AI Gateway");
+            const result = await readResponsesStream(res.body, {
+              onText: writeText,
+              onImage: addImage,
+              onToolStart: (id, name) =>
+                emit({
+                  type: "TOOL_CALL_START",
+                  toolCallId: id,
+                  toolCallName: name,
+                  parentMessageId: msgId,
+                }),
+              onToolArgs: (id, delta) =>
+                emit({ type: "TOOL_CALL_ARGS", toolCallId: id, delta }),
+            });
+            toolCalls = result.toolCalls;
+          } else {
+            const response = await fetch(`${baseUrl}/chat/completions`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify({
+                model,
+                messages: conversation,
+                ...(makesImages ? {} : { tools: AGENT_TOOLS }),
+                ...(askForImages ? { modalities: ["image", "text"] } : {}),
+                stream: true,
+              }),
+            });
 
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed || !trimmed.startsWith("data:")) continue;
-              const dataStr = trimmed.slice(5).trim();
-              if (dataStr === "[DONE]") continue;
+            if (!response.ok) {
+              const errText = await response.text();
+              if (needsResponsesApi(response.status, errText) && responsesUrl) {
+                // This model lives on the Responses API only: remember that and ask there.
+                RESPONSES_ONLY.add(model);
+                step--;
+                continue;
+              }
+              if (response.status === 400 && askForImages) {
+                // This gateway does not take the modalities field: ask again without it.
+                askForImages = false;
+                step--;
+                continue;
+              }
+              throw new Error(
+                `Neon AI Gateway error (${response.status}): ${errText}`,
+              );
+            }
 
-              try {
-                const parsed = JSON.parse(dataStr);
-                const delta = parsed.choices?.[0]?.delta ?? parsed.choices?.[0]?.message;
-                if (!delta) continue;
+            const reader = response.body?.getReader();
+            if (!reader)
+              throw new Error("No response stream from Neon AI Gateway");
 
-                const part = readDelta(delta);
-                // Helps diagnose a gateway that sends output in a field this route does not read.
-                for (const key of Object.keys(delta)) {
-                  if (!KNOWN_DELTA_KEYS.has(key) && !loggedKeys.has(key)) {
-                    loggedKeys.add(key);
-                    console.warn(`[chat] unread field in model output: "${key}" (model ${model})`);
+            const decoder = new TextDecoder();
+            let buffer = "";
+            const toolCallsMap: Record<
+              number,
+              { id: string; name: string; arguments: string }
+            > = {};
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split("\n");
+              buffer = lines.pop() || "";
+
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed || !trimmed.startsWith("data:")) continue;
+                const dataStr = trimmed.slice(5).trim();
+                if (dataStr === "[DONE]") continue;
+
+                try {
+                  const parsed = JSON.parse(dataStr);
+                  const delta =
+                    parsed.choices?.[0]?.delta ?? parsed.choices?.[0]?.message;
+                  if (!delta) continue;
+
+                  const part = readDelta(delta);
+                  // Helps diagnose a gateway that sends output in a field this route does not read.
+                  for (const key of Object.keys(delta)) {
+                    if (!KNOWN_DELTA_KEYS.has(key) && !loggedKeys.has(key)) {
+                      loggedKeys.add(key);
+                      console.warn(
+                        `[chat] unread field in model output: "${key}" (model ${model})`,
+                      );
+                    }
                   }
-                }
-                if (part.text) {
-                  if (!textStarted) {
-                    emit({ type: "TEXT_MESSAGE_START", messageId: msgId, role: "assistant" });
-                    textStarted = true;
-                  }
-                  fullText += part.text;
-                  emit({ type: "TEXT_MESSAGE_CONTENT", messageId: msgId, delta: part.text });
-                }
-                for (const url of part.images) {
-                  if (images.some((a) => a.data === url)) continue;
-                  const mime = url.match(/^data:([^;]+);/)?.[1] ?? "image/png";
-                  const image: Attachment = {
-                    id: `img_${Date.now()}_${images.length}`,
-                    name: `image-${images.length + 1}.${mime.split("/")[1] ?? "png"}`,
-                    mime,
-                    size: Math.round(url.length * 0.75),
-                    kind: "image",
-                    data: url,
-                  };
-                  images.push(image);
-                  emit({ type: "CUSTOM", name: "image", value: image });
-                }
+                  if (part.text) writeText(part.text);
+                  for (const url of part.images) addImage(url);
 
-                if (delta.tool_calls) {
-                  for (const tc of delta.tool_calls) {
-                    const idx = tc.index ?? 0;
-                    if (!toolCallsMap[idx]) {
-                      toolCallsMap[idx] = {
-                        id: tc.id || `tc_${Date.now()}_${idx}`,
-                        name: tc.function?.name || "",
-                        arguments: "",
-                      };
-                      if (toolCallsMap[idx].name) {
+                  if (delta.tool_calls) {
+                    for (const tc of delta.tool_calls) {
+                      const idx = tc.index ?? 0;
+                      if (!toolCallsMap[idx]) {
+                        toolCallsMap[idx] = {
+                          id: tc.id || `tc_${Date.now()}_${idx}`,
+                          name: tc.function?.name || "",
+                          arguments: "",
+                        };
+                        if (toolCallsMap[idx].name) {
+                          emit({
+                            type: "TOOL_CALL_START",
+                            toolCallId: toolCallsMap[idx].id,
+                            toolCallName: toolCallsMap[idx].name,
+                            parentMessageId: msgId,
+                          });
+                        }
+                      }
+                      if (tc.function?.name && !toolCallsMap[idx].name) {
+                        toolCallsMap[idx].name = tc.function.name;
                         emit({
                           type: "TOOL_CALL_START",
                           toolCallId: toolCallsMap[idx].id,
@@ -562,37 +793,29 @@ export async function POST(req: NextRequest) {
                           parentMessageId: msgId,
                         });
                       }
-                    }
-                    if (tc.function?.name && !toolCallsMap[idx].name) {
-                      toolCallsMap[idx].name = tc.function.name;
-                      emit({
-                        type: "TOOL_CALL_START",
-                        toolCallId: toolCallsMap[idx].id,
-                        toolCallName: toolCallsMap[idx].name,
-                        parentMessageId: msgId,
-                      });
-                    }
-                    if (tc.function?.arguments) {
-                      toolCallsMap[idx].arguments += tc.function.arguments;
-                      emit({
-                        type: "TOOL_CALL_ARGS",
-                        toolCallId: toolCallsMap[idx].id,
-                        delta: tc.function.arguments,
-                      });
+                      if (tc.function?.arguments) {
+                        toolCallsMap[idx].arguments += tc.function.arguments;
+                        emit({
+                          type: "TOOL_CALL_ARGS",
+                          toolCallId: toolCallsMap[idx].id,
+                          delta: tc.function.arguments,
+                        });
+                      }
                     }
                   }
+                } catch {
+                  // Ignore malformed SSE chunks
                 }
-              } catch {
-                // Ignore malformed SSE chunks
               }
             }
+
+            toolCalls = Object.values(toolCallsMap);
           }
 
           if (textStarted) {
             emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
           }
 
-          const toolCalls = Object.values(toolCallsMap);
           if (toolCalls.length === 0) {
             break;
           }
@@ -611,7 +834,11 @@ export async function POST(req: NextRequest) {
           for (const tc of toolCalls) {
             emit({ type: "TOOL_CALL_END", toolCallId: tc.id });
             const result = executeTool(tc.name, tc.arguments, knowledgeBase);
-            emit({ type: "TOOL_CALL_RESULT", toolCallId: tc.id, content: result });
+            emit({
+              type: "TOOL_CALL_RESULT",
+              toolCallId: tc.id,
+              content: result,
+            });
             conversation.push({
               role: "tool",
               tool_call_id: tc.id,
@@ -623,39 +850,54 @@ export async function POST(req: NextRequest) {
         // Ask the model what the user is likely to want next. A failure here never fails the run.
         if (replyText.trim() && !clientGone) {
           try {
-            const res = await fetch(`${baseUrl}/chat/completions`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-              signal: AbortSignal.timeout(8000),
-              body: JSON.stringify({
-                model,
-                max_tokens: 200,
-                messages: [
-                  {
-                    role: "system",
-                    content:
-                      "You suggest follow-ups in a chat app. Given the user's last message and the assistant's reply, " +
-                      "write the 3 messages the user is most likely to send next. Write them in the user's voice and " +
-                      "language, each under 60 characters, specific to this conversation. " +
-                      'Answer with a JSON array of 3 strings and nothing else.',
-                  },
-                  {
-                    role: "user",
-                    content: `User: ${(lastUserMessage?.content ?? "").slice(0, 2000)}\n\nAssistant: ${replyText.slice(0, 4000)}`,
-                  },
-                ],
-              }),
-            });
+            const onResponses = RESPONSES_ONLY.has(model);
+            const res = await fetch(
+              onResponses ? responsesUrl : `${baseUrl}/chat/completions`,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${apiKey}`,
+                },
+                signal: AbortSignal.timeout(onResponses ? 15000 : 8000),
+                body: JSON.stringify({
+                  model,
+                  ...(onResponses ? {} : { max_tokens: 200 }),
+                  [onResponses ? "input" : "messages"]: [
+                    {
+                      role: onResponses ? "developer" : "system",
+                      content:
+                        "You suggest follow-ups in a chat app. Given the user's last message and the assistant's reply, " +
+                        "write the 3 messages the user is most likely to send next. Write them in the user's voice and " +
+                        "language, each under 60 characters, specific to this conversation. " +
+                        "Answer with a JSON array of 3 strings and nothing else.",
+                    },
+                    {
+                      role: "user",
+                      content: `User: ${(lastUserMessage?.content ?? "").slice(0, 2000)}\n\nAssistant: ${replyText.slice(0, 4000)}`,
+                    },
+                  ],
+                }),
+              },
+            );
             if (res.ok) {
               const data = await res.json();
-              const raw = String(data?.choices?.[0]?.message?.content ?? "");
-              const parsed: unknown = JSON.parse(raw.slice(raw.indexOf("["), raw.lastIndexOf("]") + 1));
+              const raw = onResponses
+                ? responsesOutputText(data)
+                : String(data?.choices?.[0]?.message?.content ?? "");
+              const parsed: unknown = JSON.parse(
+                raw.slice(raw.indexOf("["), raw.lastIndexOf("]") + 1),
+              );
               if (Array.isArray(parsed)) {
                 const value = parsed
-                  .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+                  .filter(
+                    (x): x is string =>
+                      typeof x === "string" && x.trim().length > 0,
+                  )
                   .map((x) => x.trim().slice(0, 120))
                   .slice(0, 3);
-                if (value.length) emit({ type: "CUSTOM", name: "suggestions", value });
+                if (value.length)
+                  emit({ type: "CUSTOM", name: "suggestions", value });
               }
             }
           } catch {
