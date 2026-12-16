@@ -37,4 +37,5 @@ export const SCHEMA: string[] = [
 )`,
   `CREATE INDEX IF NOT EXISTS chat_companions_user_idx ON chat_companions (user_id, created_at)`,
   `ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachments jsonb NOT NULL DEFAULT '[]'::jsonb`,
+  `ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS suggestions jsonb NOT NULL DEFAULT '[]'::jsonb`,
 ];

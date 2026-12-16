@@ -15,7 +15,7 @@ export async function GET(_req: Request, { params }: Params) {
       FROM chat_sessions WHERE id = ${id} AND user_id = ${userId}`;
     if (!session) return json({ error: "Chat not found." }, 404);
     const messages = await sql`
-      SELECT id, role, content, model, tool_calls, attachments, created_at
+      SELECT id, role, content, model, tool_calls, attachments, suggestions, created_at
       FROM chat_messages
       WHERE session_id = ${id} AND user_id = ${userId}
       ORDER BY created_at, id`;
@@ -34,6 +34,7 @@ export async function GET(_req: Request, { params }: Params) {
           model: m.model ?? undefined,
           toolCalls: m.tool_calls ?? [],
           attachments: m.attachments ?? [],
+          suggestions: m.suggestions ?? [],
           createdAt: new Date(m.created_at).getTime(),
         })),
       },

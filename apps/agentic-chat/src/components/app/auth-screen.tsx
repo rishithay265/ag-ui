@@ -194,7 +194,15 @@ export function AuthScreen({ mode }: { mode: Mode }) {
           </p>
         </div>
 
-        <p className="text-sm text-muted-foreground">Accounts by Neon Auth. Chats stored in Neon Postgres.</p>
+        <p className="text-sm text-muted-foreground">
+          Accounts by Neon Auth. Chats stored in Neon Postgres.{" "}
+          <Link
+            href="/privacy"
+            className="font-medium text-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Privacy policy
+          </Link>
+        </p>
       </section>
 
       <aside className="relative hidden overflow-hidden lg:block" aria-hidden>

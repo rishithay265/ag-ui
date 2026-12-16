@@ -223,7 +223,7 @@ export function useWorkspace() {
   }, []);
 
   const send = useCallback(
-    async (raw: string, attachments: Attachment[] = []) => {
+    async (raw: string, attachments: Attachment[] = [], replaceFrom?: string) => {
       const text = raw.trim();
       if ((!text && attachments.length === 0) || !active || isStreaming) return;
       const sessionId = active.id;
@@ -243,8 +243,10 @@ export function useWorkspace() {
         toolCalls: [],
         createdAt: Date.now() + 1,
       };
-      const history = [...active.messages, userMsg];
-      const title = active.messages.length === 0 && !active.companionId ? (text || attachments[0]?.name || "New chat").slice(0, 60) : active.title;
+      const cut = replaceFrom ? active.messages.findIndex((m) => m.id === replaceFrom) : -1;
+      const earlier = cut >= 0 ? active.messages.slice(0, cut) : active.messages;
+      const history = [...earlier, userMsg];
+      const title = earlier.length === 0 && !active.companionId ? (text || attachments[0]?.name || "New chat").slice(0, 60) : active.title;
 
       patchSession(sessionId, (s) => ({
         ...s,
@@ -302,6 +304,7 @@ export function useWorkspace() {
             session: { id: sessionId, title, companionId: active.companionId },
             userMessageId: userMsg.id,
             assistantMessageId: assistantId,
+            replaceFromMessageId: cut >= 0 ? replaceFrom : undefined,
             messages: outgoing,
           }),
         });
@@ -370,6 +373,9 @@ export function useWorkspace() {
               }));
             } else if (ev.type === "RUN_ERROR") {
               patchAssistant((m) => ({ ...m, content: `${m.content}\n\n> **Error:** ${String(ev.message)}` }));
+            } else if (ev.type === "CUSTOM" && ev.name === "suggestions" && Array.isArray(ev.value)) {
+              const value = (ev.value as unknown[]).filter((x): x is string => typeof x === "string");
+              patchAssistant((m) => ({ ...m, suggestions: value }));
             } else if (ev.type === "CUSTOM" && ev.name === "storage_notice") {
               saved = false;
               setStorage("off");
@@ -394,7 +400,29 @@ export function useWorkspace() {
     [active, activeCompanion, isStreaming, settings, patchSession]
   );
 
+  /** Replace a sent message with new text and run the agent again from there. */
+  const editMessage = useCallback(
+    (messageId: string, text: string) => {
+      const original = active?.messages.find((m) => m.id === messageId && m.role === "user");
+      if (original) void send(text, original.attachments ?? [], messageId);
+    },
+    [active, send]
+  );
+
+  /** Run the agent again for the user message that led to this reply. */
+  const retry = useCallback(
+    (assistantMessageId: string) => {
+      const list = active?.messages ?? [];
+      const at = list.findIndex((m) => m.id === assistantMessageId);
+      const prompt = at > 0 ? list[at - 1] : undefined;
+      if (prompt?.role === "user") void send(prompt.content, prompt.attachments ?? [], prompt.id);
+    },
+    [active, send]
+  );
+
   return {
+    editMessage,
+    retry,
     sessions,
     active,
     activeCompanion,

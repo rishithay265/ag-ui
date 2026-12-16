@@ -157,6 +157,7 @@ export async function POST(req: NextRequest) {
     session,
     userMessageId,
     assistantMessageId,
+    replaceFromMessageId,
   } = body as {
     messages: IncomingMessage[];
     model: string;
@@ -168,6 +169,8 @@ export async function POST(req: NextRequest) {
     session?: { id: string; title: string; companionId: string | null };
     userMessageId?: string;
     assistantMessageId?: string;
+    /** An edited or retried user message: it and everything after it are replaced by this run. */
+    replaceFromMessageId?: string;
   };
 
   // Attachments arrive on user messages. Keep well-formed ones, within the size budget.
@@ -201,6 +204,14 @@ export async function POST(req: NextRequest) {
       if (owned.length === 0) {
         return Response.json({ error: "That chat belongs to another account." }, { status: 403 });
       }
+      if (replaceFromMessageId) {
+        await sql`
+          DELETE FROM chat_messages
+          WHERE session_id = ${session.id} AND user_id = ${userId}
+            AND created_at >= (
+              SELECT created_at FROM chat_messages
+              WHERE id = ${replaceFromMessageId} AND session_id = ${session.id} AND user_id = ${userId})`;
+      }
       await sql`
         INSERT INTO chat_messages (id, session_id, user_id, role, content, attachments)
         VALUES (${userMessageId}, ${session.id}, ${userId}, 'user', ${lastUserMessage?.content ?? ""},
@@ -228,6 +239,7 @@ export async function POST(req: NextRequest) {
       // assistant message is assembled from the same events.
       let replyText = "";
       const toolCalls: StoredToolCall[] = [];
+      let suggestions: string[] = [];
       let clientGone = false;
 
       const emit = (event: Record<string, unknown>) => {
@@ -249,6 +261,8 @@ export async function POST(req: NextRequest) {
             tc.result = String(event.content ?? "");
             tc.status = "completed";
           }
+        } else if (event.type === "CUSTOM" && event.name === "suggestions" && Array.isArray(event.value)) {
+          suggestions = event.value as string[];
         } else if (event.type === "RUN_ERROR") {
           replyText += `\n\n> **Error:** ${String(event.message ?? "Unknown error")}`;
         }
@@ -265,9 +279,9 @@ export async function POST(req: NextRequest) {
         if (sql && session?.id && assistantMessageId && (replyText || toolCalls.length > 0)) {
           try {
             await sql`
-              INSERT INTO chat_messages (id, session_id, user_id, role, content, model, tool_calls)
+              INSERT INTO chat_messages (id, session_id, user_id, role, content, model, tool_calls, suggestions)
               VALUES (${assistantMessageId}, ${session.id}, ${userId}, 'assistant', ${replyText}, ${model},
-                      ${JSON.stringify(toolCalls)}::jsonb)
+                      ${JSON.stringify(toolCalls)}::jsonb, ${JSON.stringify(suggestions)}::jsonb)
               ON CONFLICT (id) DO NOTHING`;
             await sql`UPDATE chat_sessions SET updated_at = now() WHERE id = ${session.id} AND user_id = ${userId}`;
           } catch (err) {
@@ -349,6 +363,13 @@ export async function POST(req: NextRequest) {
             await new Promise((r) => setTimeout(r, 15));
           }
           emit({ type: "TEXT_MESSAGE_END", messageId: msgId });
+          emit({
+            type: "CUSTOM",
+            name: "suggestions",
+            value: shouldCalc
+              ? ["Show the calculation step by step", "What would 10% growth look like?", "Explain how AG-UI streams tool calls"]
+              : ["Show me a tool call", "Which AG-UI events did this run emit?", "Compare Neon AI Gateway models"],
+          });
           emit({ type: "RUN_FINISHED", threadId, runId });
           await finish();
           return;
@@ -499,6 +520,49 @@ export async function POST(req: NextRequest) {
               tool_call_id: tc.id,
               content: result,
             });
+          }
+        }
+
+        // Ask the model what the user is likely to want next. A failure here never fails the run.
+        if (replyText.trim() && !clientGone) {
+          try {
+            const res = await fetch(`${baseUrl}/chat/completions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+              signal: AbortSignal.timeout(8000),
+              body: JSON.stringify({
+                model,
+                max_tokens: 200,
+                messages: [
+                  {
+                    role: "system",
+                    content:
+                      "You suggest follow-ups in a chat app. Given the user's last message and the assistant's reply, " +
+                      "write the 3 messages the user is most likely to send next. Write them in the user's voice and " +
+                      "language, each under 60 characters, specific to this conversation. " +
+                      'Answer with a JSON array of 3 strings and nothing else.',
+                  },
+                  {
+                    role: "user",
+                    content: `User: ${(lastUserMessage?.content ?? "").slice(0, 2000)}\n\nAssistant: ${replyText.slice(0, 4000)}`,
+                  },
+                ],
+              }),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              const raw = String(data?.choices?.[0]?.message?.content ?? "");
+              const parsed: unknown = JSON.parse(raw.slice(raw.indexOf("["), raw.lastIndexOf("]") + 1));
+              if (Array.isArray(parsed)) {
+                const value = parsed
+                  .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+                  .map((x) => x.trim().slice(0, 120))
+                  .slice(0, 3);
+                if (value.length) emit({ type: "CUSTOM", name: "suggestions", value });
+              }
+            }
+          } catch {
+            // No suggestions this time.
           }
         }
 

@@ -252,10 +252,16 @@ export default async function LandingPage() {
       </main>
 
       <footer className="border-t border-border">
-        <div className="mx-auto flex w-full max-w-6xl flex-col gap-3 px-5 py-8 text-[13px] text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+        <div className="mx-auto flex w-full max-w-6xl flex-col gap-3 px-5 py-8 text-[13px] text-muted-foreground sm:flex-row sm:items-center sm:gap-6">
           <p className="flex items-center gap-2">
             <Logo className="size-5" /> Agentic Chat, an example app for the AG-UI protocol
           </p>
+          <Link
+            href="/privacy"
+            className="inline-flex h-11 items-center underline-offset-4 hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:ml-auto"
+          >
+            Privacy policy
+          </Link>
           <a
             href="https://docs.ag-ui.com"
             className="inline-flex h-11 items-center underline-offset-4 hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"

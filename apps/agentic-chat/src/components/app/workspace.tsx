@@ -467,6 +467,8 @@ export function Workspace({ user }: { user: WorkspaceUser }) {
               loading={!active.loaded}
               firstName={firstName}
               onPrompt={send}
+              onRetry={ws.retry}
+              onEdit={ws.editMessage}
             />
             <div className="shrink-0 px-3 pb-3 sm:px-4 sm:pb-4">
               <div className="mx-auto w-full max-w-3xl">

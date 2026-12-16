@@ -1,6 +1,7 @@
 "use client";
 
-import { ArrowUpRight, FileText } from "lucide-react";
+import { useState } from "react";
+import { ArrowUpRight, CornerDownRight, FileText, Pencil } from "lucide-react";
 import type { ChatMessage, Companion } from "@/lib/types";
 import { NEON_AI_GATEWAY_MODELS } from "@/lib/models";
 import {
@@ -14,6 +15,8 @@ import { MessageBubble, MessageBubbleContent } from "@/components/agents/message
 import { StreamingResponse } from "@/components/agents/streaming-response";
 import { AgentActivity, type AgentActivityItem } from "@/components/agents/agent-activity";
 import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shimmer";
+import { CopyButton } from "@/components/motion/copy-button";
+import { Button } from "@/components/motion/button";
 import { Markdown } from "./markdown";
 import { Logo } from "./logo";
 
@@ -52,14 +55,120 @@ function toolItems(message: ChatMessage): AgentActivityItem[] {
   }));
 }
 
+function UserMessage({
+  message,
+  locked,
+  onEdit,
+}: {
+  message: ChatMessage;
+  locked: boolean;
+  onEdit: (messageId: string, text: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content);
+  const canSave = draft.trim().length > 0 || Boolean(message.attachments?.length);
+
+  const save = () => {
+    if (!canSave) return;
+    setEditing(false);
+    onEdit(message.id, draft.trim());
+  };
+
+  return (
+    <Message from="user" animateIn>
+      <MessageContent>
+        {message.attachments?.length ? (
+          <ul className="flex max-w-[85%] flex-wrap items-end justify-end gap-2">
+            {message.attachments.map((a) =>
+              a.kind === "image" ? (
+                <li key={a.id}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={a.data}
+                    alt={a.name}
+                    className="max-h-56 max-w-full rounded-xl border border-border object-contain"
+                  />
+                </li>
+              ) : (
+                <li
+                  key={a.id}
+                  className="flex min-h-11 max-w-full items-center gap-2 rounded-xl border border-border bg-card px-3 text-sm"
+                >
+                  <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="truncate">{a.name}</span>
+                </li>
+              )
+            )}
+          </ul>
+        ) : null}
+        {editing ? (
+          <div className="w-full max-w-[85%] rounded-2xl border border-ring bg-card p-2">
+            <textarea
+              autoFocus
+              aria-label="Edit message"
+              rows={Math.min(8, Math.max(2, draft.split("\n").length))}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setEditing(false);
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) save();
+              }}
+              className="block w-full resize-none bg-transparent px-2 py-1.5 text-[15px] leading-6 outline-none"
+            />
+            <div className="mt-1 flex items-center justify-between gap-2">
+              <p className="px-2 text-[13px] text-muted-foreground">Replies after this message are replaced.</p>
+              <div className="flex shrink-0 gap-1.5">
+                <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>
+                  Cancel
+                </Button>
+                <Button size="sm" onClick={save} disabled={!canSave}>
+                  Send
+                </Button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            {message.content ? (
+              <MessageBubble variant="soft" className="max-w-[85%]">
+                <MessageBubbleContent className="text-[15px] leading-6 whitespace-pre-wrap">
+                  {message.content}
+                </MessageBubbleContent>
+              </MessageBubble>
+            ) : null}
+            <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within/message:opacity-100 group-hover/message:opacity-100 pointer-coarse:opacity-100">
+              {message.content ? <CopyButton value={message.content} /> : null}
+              <button
+                type="button"
+                aria-label="Edit message"
+                disabled={locked}
+                onClick={() => {
+                  setDraft(message.content);
+                  setEditing(true);
+                }}
+                className="grid size-8 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Pencil className="size-3.5" />
+              </button>
+            </div>
+          </>
+        )}
+      </MessageContent>
+    </Message>
+  );
+}
+
 function AssistantMessage({
   message,
   live,
   onRetry,
+  onPrompt,
 }: {
   message: ChatMessage;
   live: boolean;
   onRetry?: () => void;
+  /** Set on the newest reply: its follow-up suggestions can be sent. */
+  onPrompt?: (text: string) => void;
 }) {
   const tools = toolItems(message);
   const running = (message.toolCalls ?? []).some((c) => c.status === "running");
@@ -99,7 +208,33 @@ function AssistantMessage({
             <Markdown content={message.content} streaming={live} />
           </StreamingResponse>
         ) : !live ? (
-          <p className="text-sm text-muted-foreground">The run ended without a reply.</p>
+          <div className="flex items-center gap-3">
+            <p className="text-sm text-muted-foreground">The run ended without a reply.</p>
+            {onRetry && (
+              <Button variant="outline" size="sm" onClick={onRetry}>
+                Try again
+              </Button>
+            )}
+          </div>
+        ) : null}
+        {onPrompt && message.suggestions?.length ? (
+          <ul aria-label="Suggested next messages" className="mt-1 grid w-full gap-1.5">
+            {message.suggestions.map((suggestion) => (
+              <li key={suggestion}>
+                <button
+                  type="button"
+                  onClick={() => onPrompt(suggestion)}
+                  className="group flex min-h-11 w-full items-center gap-2.5 rounded-xl border border-border px-3.5 py-2 text-left text-sm transition-[transform,border-color,background-color] duration-200 hover:translate-x-0.5 hover:border-foreground/25 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none active:translate-x-0 motion-reduce:transition-none motion-reduce:hover:translate-x-0"
+                >
+                  <CornerDownRight
+                    className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
+                    aria-hidden
+                  />
+                  {suggestion}
+                </button>
+              </li>
+            ))}
+          </ul>
         ) : null}
       </MessageContent>
     </Message>
@@ -114,6 +249,7 @@ export function Thread({
   firstName,
   onPrompt,
   onRetry,
+  onEdit,
 }: {
   messages: ChatMessage[];
   companion: Companion | null;
@@ -121,7 +257,8 @@ export function Thread({
   loading: boolean;
   firstName: string;
   onPrompt: (text: string) => void;
-  onRetry?: () => void;
+  onRetry: (assistantMessageId: string) => void;
+  onEdit: (messageId: string, text: string) => void;
 }) {
   if (loading) {
     return (
@@ -188,47 +325,14 @@ export function Thread({
       <MessageGroup spacing="default" className="gap-8">
         {messages.map((message) =>
           message.role === "user" ? (
-            <Message key={message.id} from="user" animateIn>
-              <MessageContent>
-                {message.attachments?.length ? (
-                  <ul className="flex max-w-[85%] flex-wrap items-end justify-end gap-2">
-                    {message.attachments.map((a) =>
-                      a.kind === "image" ? (
-                        <li key={a.id}>
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={a.data}
-                            alt={a.name}
-                            className="max-h-56 max-w-full rounded-xl border border-border object-contain"
-                          />
-                        </li>
-                      ) : (
-                        <li
-                          key={a.id}
-                          className="flex min-h-11 max-w-full items-center gap-2 rounded-xl border border-border bg-card px-3 text-sm"
-                        >
-                          <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                          <span className="truncate">{a.name}</span>
-                        </li>
-                      )
-                    )}
-                  </ul>
-                ) : null}
-                {message.content ? (
-                  <MessageBubble variant="soft" className="max-w-[85%]">
-                    <MessageBubbleContent className="text-[15px] leading-6 whitespace-pre-wrap">
-                      {message.content}
-                    </MessageBubbleContent>
-                  </MessageBubble>
-                ) : null}
-              </MessageContent>
-            </Message>
+            <UserMessage key={message.id} message={message} locked={isStreaming} onEdit={onEdit} />
           ) : (
             <AssistantMessage
               key={message.id}
               message={message}
               live={isStreaming && message.id === lastId}
-              onRetry={!isStreaming && message.id === lastId ? onRetry : undefined}
+              onRetry={!isStreaming ? () => onRetry(message.id) : undefined}
+              onPrompt={!isStreaming && message.id === lastId ? onPrompt : undefined}
             />
           )
         )}

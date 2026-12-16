@@ -23,6 +23,8 @@ export interface ChatMessage {
   model?: string;
   toolCalls?: ToolCallRecord[];
   attachments?: Attachment[];
+  /** Follow-up prompts the agent proposed after this reply. */
+  suggestions?: string[];
   createdAt: number;
 }
 
