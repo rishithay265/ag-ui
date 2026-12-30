@@ -772,6 +772,37 @@ export async function POST(req: NextRequest) {
                 step--;
                 continue;
               }
+              const hasImageParts = conversation.some(
+                (m) =>
+                  Array.isArray(m.content) &&
+                  m.content.some((p) => p.type === "image_url"),
+              );
+              if (
+                response.status === 400 &&
+                hasImageParts &&
+                /image|content|vision|multimodal/i.test(errText)
+              ) {
+                // This model or endpoint refused pictures: describe them in words and ask again.
+                for (const m of conversation) {
+                  if (!Array.isArray(m.content)) continue;
+                  const text = m.content
+                    .map((p) =>
+                      p.type === "text"
+                        ? p.text
+                        : p.type === "image_url"
+                          ? "[An image was attached, but this model could not receive it.]"
+                          : "",
+                    )
+                    .filter(Boolean)
+                    .join("\n\n");
+                  const rest = m.content.filter((p) => p.type === "file");
+                  m.content = rest.length
+                    ? [{ type: "text", text }, ...rest]
+                    : text;
+                }
+                step--;
+                continue;
+              }
               if (response.status === 400 && askForImages) {
                 // This gateway does not take the modalities field: ask again without it.
                 askForImages = false;

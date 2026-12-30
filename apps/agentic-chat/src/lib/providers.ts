@@ -32,7 +32,7 @@ const PROVIDERS: DirectProvider[] = [
         name: "Command A Plus",
         provider: "Cohere",
         context: 256_000,
-        inputs: ["text"],
+        inputs: ["text", "image"],
         outputs: ["text"],
       },
     ],
