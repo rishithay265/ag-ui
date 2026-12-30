@@ -8,6 +8,7 @@ import {
   toModelContent,
 } from "@/lib/attachments";
 import { resolveGateway } from "@/lib/gateway";
+import { directModels, directProviderFor } from "@/lib/providers";
 import {
   CHAT_ONLY,
   HOSTED_TOOLS,
@@ -346,10 +347,12 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const { apiKey, baseUrl, responsesUrl } = resolveGateway(
-    clientApiKey,
-    clientBaseUrl,
-  );
+  const gateway = resolveGateway(clientApiKey, clientBaseUrl);
+  // Some providers (Cohere) are called directly with the server's own key for them.
+  const direct = directProviderFor(String(model ?? ""));
+  const apiKey = direct?.apiKey ?? gateway.apiKey;
+  const baseUrl = direct?.baseUrl ?? gateway.baseUrl;
+  const responsesUrl = direct ? "" : gateway.responsesUrl;
 
   const runId = `run_${Date.now()}`;
   const threadId = session?.id ?? `thread_${Date.now()}`;
@@ -585,7 +588,9 @@ export async function POST(req: NextRequest) {
             ? `\n\nYou have access to ${knowledgeBase.length} knowledge base item(s) (${knowledgeBase.map((k) => k.name).join(", ")}). Use the \`search_knowledge_base\` tool whenever the user asks about them.`
             : "";
 
-        const known = BUILT_IN_CATALOG.find((m) => m.id === model);
+        const known = [...BUILT_IN_CATALOG, ...directModels()].find(
+          (m) => m.id === model,
+        );
         const inputs = known?.inputs ?? ["text", "image", "pdf"];
         const makesImages = isImageModel(
           known ?? { id: model, name: prettyName(model), outputs: [] },
@@ -751,6 +756,7 @@ export async function POST(req: NextRequest) {
               body: JSON.stringify({
                 model,
                 messages: conversation,
+                ...(direct?.extra ?? {}),
                 ...(makesImages ? {} : { tools: AGENT_TOOLS }),
                 ...(askForImages ? { modalities: ["image", "text"] } : {}),
                 stream: true,
@@ -773,7 +779,7 @@ export async function POST(req: NextRequest) {
                 continue;
               }
               throw new Error(
-                `Neon AI Gateway error (${response.status}): ${errText}`,
+                `${direct?.name ?? "Neon AI Gateway"} error (${response.status}): ${errText}`,
               );
             }
 
@@ -936,6 +942,7 @@ export async function POST(req: NextRequest) {
                 body: JSON.stringify({
                   model,
                   ...(onResponses ? {} : { max_tokens: 200 }),
+                  ...(direct?.quickExtra ?? {}),
                   [onResponses ? "input" : "messages"]: [
                     {
                       role: onResponses ? "developer" : "system",
